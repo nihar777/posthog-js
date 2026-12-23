@@ -1,5 +1,151 @@
 # posthog-react-native
 
+## 5.6.1
+
+### Patch Changes
+
+- [#6313](https://github.com/PostHog/posthog-js/pull/6313) [`d09c965`](https://github.com/PostHog/posthog-js/commit/d09c965156a3bb9e1ee4c6e4bc90bff87b3d0702) Thanks [@ioannisj](https://github.com/ioannisj)! - Let the project's network timing setting turn Android network recording in session replay on or off without an app restart. Requires `@posthog/react-native-plugin` 3.2.0 or later.
+  (2026-12-23)
+- Updated dependencies [[`d09c965`](https://github.com/PostHog/posthog-js/commit/d09c965156a3bb9e1ee4c6e4bc90bff87b3d0702)]:
+  - @posthog/react-native-plugin@3.2.0
+
+## 5.6.0
+
+### Minor Changes
+
+- [#6294](https://github.com/PostHog/posthog-js/pull/6294) [`b803164`](https://github.com/PostHog/posthog-js/commit/b803164106bdd029b09271de1325d52017003c0f) Thanks [@carlos-marchal-ph](https://github.com/carlos-marchal-ph)! - Size `captureAi()` events against the limit PostHog names for the project, kept across launches and 12000000 bytes until PostHog names it, let `captureAiMaxEventBytes` go up to 48000000, and send an AI event PostHog refuses as too large once more without its content. `captureAiMaxEventBytes` now bounds the event's serialized `properties` only, as PostHog measures it; before, it bounded the whole event. Stored AI events over a limit lowered since they were queued are now sent without their content instead of dropped.
+  (2026-12-22)
+
+## 5.5.1
+
+### Patch Changes
+
+- [#6014](https://github.com/PostHog/posthog-js/pull/6014) [`6da7641`](https://github.com/PostHog/posthog-js/commit/6da76411a61fa2e0e5c9f98ab89f6875f97328f6) Thanks [@haacked](https://github.com/haacked)! - Keep `$ip`, `$cookieless_mode`, `$raw_user_agent`, `$host`, `$timezone` and `$cookieless_extra` on minimal `$feature_flag_called` events, so cookieless ingestion no longer drops them and posthog-node keeps the visitor IP its framework integrations attach.
+  (2026-12-21)
+
+- [#6016](https://github.com/PostHog/posthog-js/pull/6016) [`f6d3194`](https://github.com/PostHog/posthog-js/commit/f6d3194f8668bbcddb2f9f3cdbf8c25f96dbda71) Thanks [@haacked](https://github.com/haacked)! - Keep the browser, OS, device type and viewport properties on minimal `$feature_flag_called` events from client SDKs, so a flag call that starts a session no longer blanks the session's initial device properties. Minimal events marked with `$is_server: true` drop `$current_url` and these device properties, because on a server they describe the backend request. posthog-node therefore strips them unless its `isServer` option is `false`. Minimal events from every SDK drop `$pathname`.
+  (2026-12-21)
+- Updated dependencies [[`6da7641`](https://github.com/PostHog/posthog-js/commit/6da76411a61fa2e0e5c9f98ab89f6875f97328f6), [`f6d3194`](https://github.com/PostHog/posthog-js/commit/f6d3194f8668bbcddb2f9f3cdbf8c25f96dbda71)]:
+  - @posthog/core@1.74.1
+
+## 5.5.0
+
+### Minor Changes
+
+- [#6162](https://github.com/PostHog/posthog-js/pull/6162) [`368a0a1`](https://github.com/PostHog/posthog-js/commit/368a0a199ddef5818ac25d4db3968ef337393a9e) Thanks [@turnipdabeets](https://github.com/turnipdabeets)! - Keep `@posthog/react-native-plugin`'s app-launch setup on the JS user's identity, consent and session
+  (2026-12-18)
+
+- [#6162](https://github.com/PostHog/posthog-js/pull/6162) [`368a0a1`](https://github.com/PostHog/posthog-js/commit/368a0a199ddef5818ac25d4db3968ef337393a9e) Thanks [@turnipdabeets](https://github.com/turnipdabeets)! - Add the `earlyNativeSetup` Expo config plugin option, which writes the keys `@posthog/react-native-plugin` reads to set PostHog up at app launch
+  (2026-12-18)
+
+### Patch Changes
+
+- Updated dependencies [[`368a0a1`](https://github.com/PostHog/posthog-js/commit/368a0a199ddef5818ac25d4db3968ef337393a9e), [`1323d35`](https://github.com/PostHog/posthog-js/commit/1323d35d617eb88df83c97f33f320b13f9450979)]:
+  - @posthog/react-native-plugin@3.1.0
+
+## 5.4.5
+
+### Patch Changes
+
+- [#6253](https://github.com/PostHog/posthog-js/pull/6253) [`1589227`](https://github.com/PostHog/posthog-js/commit/1589227dc4f2a10145310c518744c32930b714fa) Thanks [@pcbeingused33](https://github.com/pcbeingused33)! - Fix a throwing `posthog.on()` listener interrupting SDK calls such as `capture()` and skipping the remaining listeners
+  (2026-12-17)
+- Updated dependencies [[`1589227`](https://github.com/PostHog/posthog-js/commit/1589227dc4f2a10145310c518744c32930b714fa)]:
+  - @posthog/core@1.73.8
+
+## 5.4.4
+
+### Patch Changes
+
+- [#6178](https://github.com/PostHog/posthog-js/pull/6178) [`9bc952b`](https://github.com/PostHog/posthog-js/commit/9bc952b5e9d069b3be36da762ed5358258c67111) Thanks [@itsvedantkumar](https://github.com/itsvedantkumar)! - Show a survey's open choice label as written, so existing open choices lose the colon that was always added ("Other:" now shows as "Other"); to keep it, add the colon to the choice text.
+  (2026-12-17)
+
+## 5.4.3
+
+### Patch Changes
+
+- [#6237](https://github.com/PostHog/posthog-js/pull/6237) [`73cbf77`](https://github.com/PostHog/posthog-js/commit/73cbf77e857320495ea959402e27fdffa29aa722) Thanks [@marandaneto](https://github.com/marandaneto)! - docs: explain that setPersonProperties before identify creates a billed person profile under identified_only
+  (2026-12-17)
+- Updated dependencies [[`73cbf77`](https://github.com/PostHog/posthog-js/commit/73cbf77e857320495ea959402e27fdffa29aa722)]:
+  - @posthog/core@1.73.7
+  - @posthog/types@1.430.1
+
+## 5.4.2
+
+### Patch Changes
+
+- [#6144](https://github.com/PostHog/posthog-js/pull/6144) [`64924c4`](https://github.com/PostHog/posthog-js/commit/64924c475fa9ef144aeb339bc063481f887a1a2c) Thanks [@pcbeingused33](https://github.com/pcbeingused33)! - fix: surveys with a wait period can show again after `reset()` without an app restart
+  (2026-12-16)
+
+## 5.4.1
+
+### Patch Changes
+
+- [#6156](https://github.com/PostHog/posthog-js/pull/6156) [`26d0900`](https://github.com/PostHog/posthog-js/commit/26d0900c0970bbcc6bf4af03d02c510c8145b827) Thanks [@pcbeingused33](https://github.com/pcbeingused33)! - Load feature flags and keep cached surveys when the startup remote config request fails.
+  (2026-12-16)
+- Updated dependencies [[`26d0900`](https://github.com/PostHog/posthog-js/commit/26d0900c0970bbcc6bf4af03d02c510c8145b827)]:
+  - @posthog/core@1.73.6
+
+## 5.4.0
+
+### Minor Changes
+
+- [#6215](https://github.com/PostHog/posthog-js/pull/6215) [`89ae477`](https://github.com/PostHog/posthog-js/commit/89ae47773a5a9e0ab8ae1c0f15c2bbdb5a3b38f3) Thanks [@turnipdabeets](https://github.com/turnipdabeets)! - Support action-triggered surveys in React Native for captured events and their properties.
+  (2026-12-16)
+
+### Patch Changes
+
+- [#6146](https://github.com/PostHog/posthog-js/pull/6146) [`cbb0476`](https://github.com/PostHog/posthog-js/commit/cbb04764a2f3d3b684f1b6096b00df3f08521858) Thanks [@pcbeingused33](https://github.com/pcbeingused33)! - Drop a group type's cached flag properties when `group()` replaces its key, so flags are not evaluated for the new group with the old group's properties.
+  (2026-12-16)
+
+- [#6195](https://github.com/PostHog/posthog-js/pull/6195) [`4d8acd7`](https://github.com/PostHog/posthog-js/commit/4d8acd746537021e9bfc72739dbd49dfb4c04e07) Thanks [@Ultranmus](https://github.com/Ultranmus)! - Send capture requests uncompressed on Android, where React Native drops the gzip `Content-Encoding` header and the server rejected the batches
+  (2026-12-16)
+
+- [#6215](https://github.com/PostHog/posthog-js/pull/6215) [`89ae477`](https://github.com/PostHog/posthog-js/commit/89ae47773a5a9e0ab8ae1c0f15c2bbdb5a3b38f3) Thanks [@turnipdabeets](https://github.com/turnipdabeets)! - Trigger event and action surveys on `$identify` and `$autocapture`.
+  (2026-12-16)
+- Updated dependencies [[`5b2e345`](https://github.com/PostHog/posthog-js/commit/5b2e34598b8d2b09d9fddfdc47226beff0dc3ddb), [`cbb0476`](https://github.com/PostHog/posthog-js/commit/cbb04764a2f3d3b684f1b6096b00df3f08521858), [`a9b2a6a`](https://github.com/PostHog/posthog-js/commit/a9b2a6a07c642dc01203b28811740c71613d5745), [`89ae477`](https://github.com/PostHog/posthog-js/commit/89ae47773a5a9e0ab8ae1c0f15c2bbdb5a3b38f3), [`89ae477`](https://github.com/PostHog/posthog-js/commit/89ae47773a5a9e0ab8ae1c0f15c2bbdb5a3b38f3)]:
+  - @posthog/types@1.429.2
+  - @posthog/core@1.73.5
+  - @posthog/react-native-plugin@3.0.2
+
+## 5.3.0
+
+### Minor Changes
+
+- [#6038](https://github.com/PostHog/posthog-js/pull/6038) [`fa886f1`](https://github.com/PostHog/posthog-js/commit/fa886f1039b55b8ab734a225eaecdf2799528693) Thanks [@phillram](https://github.com/phillram)! - Survey link questions can now hide their button with `hideButton`, so an announcement shows only its text and the close button. The button is hidden only when the link question is the survey's only question and the survey shows a close button: a web popup or the React Native survey modal. Inline web surveys keep the button.
+  (2026-12-15)
+
+### Patch Changes
+
+- Updated dependencies [[`63a5768`](https://github.com/PostHog/posthog-js/commit/63a57686391e0092198ce9c05cb066b4c10323fa), [`fa886f1`](https://github.com/PostHog/posthog-js/commit/fa886f1039b55b8ab734a225eaecdf2799528693)]:
+  - @posthog/types@1.429.1
+  - @posthog/core@1.73.4
+
+## 5.2.4
+
+### Patch Changes
+
+- [#6177](https://github.com/PostHog/posthog-js/pull/6177) [`5f91da0`](https://github.com/PostHog/posthog-js/commit/5f91da0f5086b6e7f7892f946b3d2ef0154cbb65) Thanks [@https-shubhamsahu](https://github.com/https-shubhamsahu)! - Autocapture applies the browser's card number and SSN checks to a tapped element's text, props and capture attributes. Card numbers are cut out of text, and a prop or capture attribute that contains a card number or looks like an SSN (any 9-digit value) is no longer sent.
+  (2026-12-14)
+- Updated dependencies [[`5f91da0`](https://github.com/PostHog/posthog-js/commit/5f91da0f5086b6e7f7892f946b3d2ef0154cbb65)]:
+  - @posthog/core@1.73.3
+
+## 5.2.3
+
+### Patch Changes
+
+- [#6192](https://github.com/PostHog/posthog-js/pull/6192) [`57c85dd`](https://github.com/PostHog/posthog-js/commit/57c85ddbd99349ec46ee936421b5fd6f4a7f02c5) Thanks [@nihar777](https://github.com/nihar777)! - Require Xcode 26.3 or later for the native plugin with CocoaPods: `pod install` now fails early on older Xcode, and the docs say so
+  (2026-12-14)
+- Updated dependencies [[`38034f5`](https://github.com/PostHog/posthog-js/commit/38034f50eaecb7a4f420d27e53cd4e07d6231eb6), [`57c85dd`](https://github.com/PostHog/posthog-js/commit/57c85ddbd99349ec46ee936421b5fd6f4a7f02c5)]:
+  - @posthog/types@1.429.0
+  - @posthog/react-native-plugin@3.0.1
+
+## 5.2.2
+
+### Patch Changes
+
+- [#6172](https://github.com/PostHog/posthog-js/pull/6172) [`5e622a6`](https://github.com/PostHog/posthog-js/commit/5e622a600640807faf4232176c060e118e475eb0) Thanks [@ioannisj](https://github.com/ioannisj)! - Stop sending `$feature_flag_called` when session replay evaluates its linked flag (`linkedFlag`) or a trigger group flag. These internal reads no longer count users as exposed to an experiment on those flags. This reverts the replay flag report added in 5.2.0.
+  (2026-12-14)
+
 ## 5.2.1
 
 ### Patch Changes

@@ -92,6 +92,60 @@ describe('absolute url to stylesheet', () => {
     );
   });
 
+  it.each([
+    ['https://example.com/sign-in', '../images/a.jpg'],
+    ['https://example.com/sign-in', '../../images/a.jpg'],
+    ['https://example.com/', '../images/a.jpg'],
+    ['https://example.com', '../images/a.jpg'],
+    ['https://example.com', 'images/a.jpg'],
+    ['https://example.com/app/sign-in', '../../../images/a.jpg'],
+  ])(
+    'keeps the host when the path climbs above the site root (%s, %s)',
+    (base, path) => {
+      expect(absolutifyURLs(`url("${path}")`, base)).toBe(
+        `url("https://example.com/images/a.jpg")`,
+      );
+    },
+  );
+
+  it.each([
+    ['about:blank', 'a.jpg', 'a.jpg'],
+    ['about:blank', '../a.jpg', 'a.jpg'],
+    ['css/style.css', '../../a.jpg', 'a.jpg'],
+  ])(
+    'resolves against a base without a host as before (%s, %s)',
+    (base, path, expected) => {
+      expect(absolutifyURLs(`url(${path})`, base)).toBe(`url(${expected})`);
+    },
+  );
+
+  it.each([
+    ['https://example.com/app/sign-in?layout=/wide/light', 'a.jpg'],
+    ['https://example.com/app/sign-in?layout=/wide/light', './a.jpg'],
+    ['https://example.com/app/x/sign-in?layout=/wide/light', '../a.jpg'],
+    ['https://example.com/app/sign-in?layout=/wide#/tab/one', 'a.jpg'],
+  ])('ignores slashes in the base query (%s, %s)', (base, path) => {
+    expect(absolutifyURLs(`url(${path})`, base)).toBe(
+      `url(https://example.com/app/a.jpg)`,
+    );
+  });
+
+  it('keeps the host of an inline style URL that climbs above the site root', () => {
+    const dom = new JSDOM('', { url: 'https://example.com/sign-in' });
+    try {
+      expect(
+        transformAttribute(
+          dom.window.document,
+          'div',
+          'style',
+          'background-image: url("../images/login/a.jpg")',
+        ),
+      ).toBe('background-image: url("https://example.com/images/login/a.jpg")');
+    } finally {
+      dom.window.close();
+    }
+  });
+
   it.each(['', "'", '"'])(
     'preserves fragment path segments and ignores the base fragment (quote: %s)',
     (quote) => {
@@ -1969,4 +2023,81 @@ describe('SVG <image> data: URI size cap', () => {
       expect(result).toBe(LARGE_DATA_URI);
     },
   );
+});
+
+describe('blocked elements', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('does not recompress the image of a blocked <img>', () => {
+    const toDataURL = vi
+      .spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/webp;base64,small');
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+
+    const img = document.createElement('img');
+    img.className = 'blockblock';
+    img.src = 'data:image/jpeg;base64,' + 'A'.repeat(200_000);
+    Object.defineProperty(img, 'complete', { value: true });
+    Object.defineProperty(img, 'naturalWidth', { value: 100 });
+    Object.defineProperty(img, 'naturalHeight', { value: 100 });
+    document.body.appendChild(img);
+
+    const sn = serializeNodeWithId(img, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: 'blockblock',
+      blockSelector: null,
+      maskTextClass: 'maskmask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskTextFn: undefined,
+      maskInputFn: undefined,
+      slimDOMOptions: {},
+      dataURLOptions: { type: 'image/webp', quality: 0.4 },
+    }) as elementNode;
+
+    expect(toDataURL).not.toHaveBeenCalled();
+    expect(sn.attributes.src).toBeUndefined();
+    expect(sn.attributes.class).toBe('blockblock');
+  });
+
+  it('does not read the pixels of a blocked <canvas>', () => {
+    const canvas = document.createElement('canvas');
+    canvas.className = 'blockblock';
+    (canvas as { __context?: string }).__context = '2d';
+    const getContext = vi.fn(() => ({
+      getImageData: vi.fn(() => ({
+        data: new Uint8ClampedArray([255, 0, 0, 255]),
+      })),
+    }));
+    canvas.getContext = getContext as unknown as typeof canvas.getContext;
+    const toDataURL = vi.fn(() => 'data:image/webp;base64,pixels');
+    canvas.toDataURL = toDataURL;
+    document.body.appendChild(canvas);
+
+    const sn = serializeNodeWithId(canvas, {
+      doc: document,
+      mirror: new Mirror(),
+      blockClass: 'blockblock',
+      blockSelector: null,
+      maskTextClass: 'maskmask',
+      maskTextSelector: null,
+      skipChild: false,
+      inlineStylesheet: true,
+      maskTextFn: undefined,
+      maskInputFn: undefined,
+      slimDOMOptions: {},
+      recordCanvas: true,
+      canvasMaskingConfigured: () => false,
+    }) as elementNode;
+
+    expect(getContext).not.toHaveBeenCalled();
+    expect(toDataURL).not.toHaveBeenCalled();
+    expect(sn.attributes.rr_dataURL).toBeUndefined();
+  });
 });

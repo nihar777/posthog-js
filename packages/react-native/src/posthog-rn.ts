@@ -34,11 +34,13 @@ import {
 import {
   AI_CAPTURE_ENDPOINT,
   ANALYTICS_CAPTURE_ENDPOINT,
+  AiEventCap,
   CaptureError,
   type CaptureDroppedEvent,
   V1CaptureSender,
   canonicalizeUuid,
   eventUuidv7,
+  resolveAiMaxEventBytes,
   serializeV1Event,
   wireProblem,
   type SerializedV1Event,
@@ -57,7 +59,6 @@ import {
 import {
   CaptureAiLane,
   type CaptureAiEventFiles,
-  CAPTURE_AI_DEFAULT_MAX_EVENT_BYTES,
   CAPTURE_AI_DEFAULT_MAX_QUEUE_SIZE,
   CAPTURE_AI_DEFAULT_TIMEOUT_MS,
 } from './capture-ai-lane'
@@ -458,14 +459,15 @@ export interface PostHogOptions extends Omit<
   captureAiRequestTimeoutMs?: number
 
   /**
-   * Maximum size, in bytes, of a serialized {@link PostHog.captureAi} event. A larger event is sent without
-   * `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, with
-   * `$ai_content_removal_reason: 'event_too_large'` and `$ai_event_bytes_before_removal` set, so its model, token and
-   * cost data still arrive. The SDK drops an event still over the limit, or with none of those properties, and
-   * `captureAi()` returns `undefined`. Use it to lower the limit: PostHog drops AI events
-   * whose properties are over 8 MiB, so a larger value, or a value of `0` or less, uses the default.
+   * The largest {@link PostHog.captureAi} event to send whole, in bytes of its serialized `properties`, as PostHog
+   * measures it. A larger event is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`,
+   * `$ai_output_state` and `$ai_tools`, with `$ai_content_removal_reason: 'event_too_large'` and
+   * `$ai_event_bytes_before_removal` set, so its model, token and cost data still arrive. The SDK drops an event still
+   * over the limit, or with none of those properties, and `captureAi()` returns `undefined`. PostHog tells the SDK your
+   * project's cap, which the SDK keeps across launches, and the SDK uses the lower of the two. A value above 48000000
+   * uses 48000000, and a value below 1 uses the default.
    *
-   * @default 8454144 (8 MiB plus 64 KiB for the rest of the event)
+   * @default your project's cap, 12000000 until PostHog names it
    */
   captureAiMaxEventBytes?: number
 
@@ -542,12 +544,32 @@ type CaptureAiOptions = PostHogCaptureOptions & { _captureAi?: true; _admission?
 // sdk-specs event-batcher: capture v1 requests carry at most 5 MiB of event bytes.
 const CAPTURE_V1_BATCH_BYTE_TARGET = 5 * 1024 * 1024
 
+// Outside PostHogPersistedProperty, so reset() keeps it and it never becomes an event property. The events storage
+// it lives in is the project token's own, so a client of another token never reads it.
+const AI_MAX_EVENT_BYTES_KEY = 'capture_ai_max_event_bytes'
+
+/** Printed whatever `debug` is. */
+const warnInConsole = (message: string): void => {
+  try {
+    console.warn(`[PostHog] ${message}`)
+  } catch {
+    // A throwing console must not break the caller, such as a send that got a response.
+  }
+}
+
 export class PostHog extends PostHogCoreBase {
   private _persistence: PostHogOptions['persistence']
+  private _defaultOptIn: boolean
+  private _nativeSetUpBeforeJs = false
+  // Settles once JS knows whether native was set up before it, and has adopted it if so.
+  private _earlyNativeDetect: Promise<void> = Promise.resolve()
   private _eventsStorage: PostHogRNStorage
   private _logsStorage: PostHogRNStorage
   private _aiEventFiles?: CaptureAiEventFiles
   private _aiLane: CaptureAiLane
+  private _aiEventCap: AiEventCap
+  // Set once storage has loaded, so a learned cap can be written to it.
+  private _aiEventCapStorable = false
   // Set while `_shutdown` runs: core's drain loop calls `flush()`, and the AI lane drains on its own there.
   private _shuttingDown = false
   private _captureAiSender?: V1CaptureSender
@@ -573,6 +595,7 @@ export class PostHog extends PostHogCoreBase {
   // Unsupported: no native plugin is installed, so push can never start — latched so the
   // enable check stops recomputing, without claiming an instance that isn't there.
   private _pushNativeInitialized: boolean = false
+  private _earlyNativeAdoptedInitialized: boolean = false
   private _fatalJsCaptureNativeInitialized: boolean = false
   private _pushNativeUnsupported: boolean = false
   private _sessionReplayMacOSWarned: boolean = false
@@ -596,7 +619,6 @@ export class PostHog extends PostHogCoreBase {
   private _isShutDown = false
   // Serializes re-arm evaluations so concurrent flags reloads don't interleave.
   private _sessionReplayEvalChain: Promise<void> = Promise.resolve()
-  private _pendingReplayFlagReports: Set<string> | undefined
   // Serializes every JS->native command (identity, consent, push) so they reach native in
   // call order. See _enqueueNative.
   private _nativeChain: Promise<void> = Promise.resolve()
@@ -749,6 +771,7 @@ export class PostHog extends PostHogCoreBase {
     // Replay has no macOS backend, so opt-in has nothing to restart there.
     this._sessionReplayWanted = options?.enableSessionReplay === true && !isMacOS()
     this._persistence = options?.persistence ?? 'file'
+    this._defaultOptIn = options?.defaultOptIn ?? true
     this._disableSurveys = options?.disableSurveys ?? false
     this._errorTracking = new ErrorTracking(this, options?.errorTracking, this._logger, {
       captureFatalException: (error, hint, eventUuid, timestamp, prepareNativeCapture) =>
@@ -808,7 +831,11 @@ export class PostHog extends PostHogCoreBase {
       const aiEventStorage =
         this.isDisabled || options?.customStorage ? undefined : buildAiEventStorage(this.projectToken)
       if (aiEventStorage) {
-        this._aiEventFiles = { storage: aiEventStorage, suffix: AI_EVENT_FILE_SUFFIX, projectToken: this.projectToken }
+        this._aiEventFiles = {
+          storage: aiEventStorage,
+          suffix: AI_EVENT_FILE_SUFFIX,
+          projectToken: this.projectToken,
+        }
       }
       // `allSettled` so one pipeline's preload failure doesn't block the other. The failing
       // cache starts empty; future writes still target its configured storage backend.
@@ -836,6 +863,10 @@ export class PostHog extends PostHogCoreBase {
       this._logsStorage = createLogsMemoryStorage()
     }
     this._analyticsCompression = options?.disableCompression ? 'none' : 'gzip'
+    this._aiEventCap = new AiEventCap(
+      resolveAiMaxEventBytes(options?.captureAiMaxEventBytes, warnInConsole),
+      warnInConsole
+    )
     this._aiLane = this._createCaptureAiLane(options)
     if (this.isDisabled) {
       this._aiLane.stop()
@@ -929,6 +960,14 @@ export class PostHog extends PostHogCoreBase {
     })
 
     const initAfterStorage = (): void => {
+      // A cap capture named while storage loaded is newer than the stored one, which the load put back.
+      this._aiEventCapStorable = true
+      const learnedWhileLoading = this._aiEventCap.learned
+      if (learnedWhileLoading === undefined) {
+        this._aiEventCap.observe(this._eventsStorage.getItem(AI_MAX_EVENT_BYTES_KEY))
+      } else {
+        this._eventsStorage.setItem(AI_MAX_EVENT_BYTES_KEY, learnedWhileLoading)
+      }
       // Clear flag overrides persisted by 4.x's overrideFeatureFlag().
       this.setPersistedProperty(PostHogPersistedProperty.OverrideFeatureFlags, null)
       // reset session id on app restart
@@ -959,6 +998,8 @@ export class PostHog extends PostHogCoreBase {
       this._isInitialized = true
 
       if (this.isDisabled) {
+        // Native set up early from Info.plist or AndroidManifest keys runs whatever JS decides.
+        this._earlyNativeDetect = this._detectEarlyNativeSetup()
         return
       }
 
@@ -984,6 +1025,8 @@ export class PostHog extends PostHogCoreBase {
 
       void this.startSessionReplay(options, cachedRemoteConfig ?? undefined)
 
+      this._earlyNativeDetect = this._detectEarlyNativeSetup()
+
       // Re-evaluate session replay on every flags load/reload so the linked flag
       // gates recording without an app restart. A pending manual start can also retry here,
       // even when replay was disabled at setup.
@@ -1007,6 +1050,48 @@ export class PostHog extends PostHogCoreBase {
       this._initPromise = Promise.resolve()
       initAfterStorage()
     }
+  }
+
+  // Native set up early, from Info.plist or AndroidManifest keys, runs whether or not a JS feature
+  // needs it. Set it up from JS too, so it follows JS identity, consent and session. Early setup
+  // waits for JS to run once, so this also sets native up when the keys are there but it hasn't.
+  private async _detectEarlyNativeSetup(): Promise<void> {
+    const plugin = OptionalReactNativePlugin
+    if (isWeb() || !plugin || typeof plugin.isNativeSetUp !== 'function') {
+      return
+    }
+    // A client disabled for a missing or personal key says nothing about the native project.
+    if (this.isDisabled && (!this.projectToken || this.projectToken.startsWith('phx_'))) {
+      return
+    }
+    try {
+      if ((await plugin.isNativeSetUp(this.projectToken, this.host)) !== true) {
+        return
+      }
+    } catch (e) {
+      this._logger.warn(`Failed to check whether native PostHog is set up: ${e}.`)
+      return
+    }
+    this._nativeSetUpBeforeJs = true
+    if (this.isDisabled) {
+      // A disabled duplicate of the client that owns native mustn't opt that client out.
+      if (nativeSessionOwner && nativeSessionOwner !== this && this._isSameProjectAs(nativeSessionOwner)) {
+        return
+      }
+      // A disabled client tracks nothing, so native captures nothing either, on later launches too.
+      try {
+        await plugin.setOptOut(true)
+      } catch (e) {
+        this._logger.warn(`Failed to opt native PostHog out: ${e}.`)
+      }
+      return
+    }
+    await this._evaluateAndStartSessionReplay()
+  }
+
+  // Another project's client leaves native set up before JS alone.
+  private _adoptsEarlyNative(): boolean {
+    return this._nativeSetUpBeforeJs && (!nativeSessionOwner || this._isSameProjectAs(nativeSessionOwner))
   }
 
   /**
@@ -1275,11 +1360,13 @@ export class PostHog extends PostHogCoreBase {
       !this._loggedNoGzip &&
       this._analyticsCompression === 'gzip' &&
       Platform.OS !== 'web' &&
+      // On Android this is a React Native limit, not a missing plugin, so the hint below doesn't apply.
+      Platform.OS !== 'android' &&
       !isCaptureGzipAvailable()
     ) {
       this._loggedNoGzip = true
       this._logger.info(
-        'Requests are sent uncompressed: gzip on iOS and Android needs @posthog/react-native-plugin 3.0 or later. See https://posthog.com/docs/libraries/react-native'
+        'Requests are sent uncompressed: gzip on iOS needs @posthog/react-native-plugin 3.0 or later. See https://posthog.com/docs/libraries/react-native'
       )
     }
   }
@@ -1481,15 +1568,30 @@ export class PostHog extends PostHogCoreBase {
     this._captureAiSender ??= this._newCaptureV1Sender(
       AI_CAPTURE_ENDPOINT,
       this._captureAiCompression,
-      this._captureAiTimeoutMs
+      this._captureAiTimeoutMs,
+      (value) => this._learnAiEventCap(value)
     )
     return this._captureAiSender
+  }
+
+  /**
+   * Takes a cap capture named for this project, and stores it for the next launch when it changes. Until storage has
+   * loaded it stays in memory, as a write would persist the incomplete cache over the stored identity and events.
+   */
+  private _learnAiEventCap(value: unknown): void {
+    const before = this._aiEventCap.learned
+    this._aiEventCap.observe(value)
+    const learned = this._aiEventCap.learned
+    if (learned !== before && this._aiEventCapStorable) {
+      this._eventsStorage.setItem(AI_MAX_EVENT_BYTES_KEY, learned)
+    }
   }
 
   private _newCaptureV1Sender(
     path: typeof ANALYTICS_CAPTURE_ENDPOINT | typeof AI_CAPTURE_ENDPOINT,
     compression: 'gzip' | 'none',
-    requestTimeoutMs: number
+    requestTimeoutMs: number,
+    onMaxEventBytes?: (value: unknown) => void
   ): V1CaptureSender {
     // Printed whatever `debug` is, once per status: a 404 keeps every event queued and a 401 drops them. The
     // host is left out, so credentials in its userinfo, path or query never reach the console.
@@ -1505,11 +1607,7 @@ export class PostHog extends PostHogCoreBase {
         return
       }
       warnedStatuses.add(status)
-      try {
-        console.warn(`[PostHog] ${warning}`)
-      } catch {
-        // A throwing console must not turn the response into a failed send.
-      }
+      warnInConsole(warning)
     }
     return new V1CaptureSender(
       {
@@ -1540,6 +1638,7 @@ export class PostHog extends PostHogCoreBase {
           this._logger.warn(summary)
           this._emitCaptureError(error)
         },
+        onMaxEventBytes,
       }
     )
   }
@@ -1554,13 +1653,6 @@ export class PostHog extends PostHogCoreBase {
       this._logger.warn(`captureAiCompression "${String(compression)}" is not supported; using gzip.`)
     }
     this._captureAiTimeoutMs = positive(options?.captureAiRequestTimeoutMs) ?? CAPTURE_AI_DEFAULT_TIMEOUT_MS
-    let maxEventBytes = positive(options?.captureAiMaxEventBytes) ?? CAPTURE_AI_DEFAULT_MAX_EVENT_BYTES
-    if (maxEventBytes > CAPTURE_AI_DEFAULT_MAX_EVENT_BYTES) {
-      this._logger.warn(
-        `captureAiMaxEventBytes ${maxEventBytes} is over the ${CAPTURE_AI_DEFAULT_MAX_EVENT_BYTES}-byte limit; using the limit.`
-      )
-      maxEventBytes = CAPTURE_AI_DEFAULT_MAX_EVENT_BYTES
-    }
     const maxQueueSize = Math.max(
       1,
       Math.floor(positive(options?.captureAiMaxQueueSize) ?? CAPTURE_AI_DEFAULT_MAX_QUEUE_SIZE)
@@ -1573,7 +1665,9 @@ export class PostHog extends PostHogCoreBase {
         maxBatchSize: Math.max(this.flushAt, options?.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE),
         flushIntervalMs: options?.flushInterval ?? DEFAULT_FLUSH_INTERVAL_MS,
         maxQueueSize,
-        maxEventBytes: Math.floor(maxEventBytes),
+        maxEventBytes: () => this._aiEventCap.limit(),
+        // Read later, as the constructor assigns _initPromise after it creates the lane.
+        limitLoaded: () => this._initPromise,
       },
       () => this._getCaptureAiSender(),
       this._logger,
@@ -2281,10 +2375,11 @@ export class PostHog extends PostHogCoreBase {
    *
    * Takes the same arguments as `capture()` and goes through the same `before_send`. The event is
    * queued separately from other events. The SDK doesn't redact or truncate prompts, outputs or media,
-   * but an event over `captureAiMaxEventBytes` (8 MiB plus 64 KiB by default) is sent without
+   * but an event over the limit (your project's cap, or a lower `captureAiMaxEventBytes`) is sent without
    * `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and
-   * `$ai_tools`, and one still over it is dropped. PostHog drops an event sent here whose name
-   * doesn't start with `$ai_`. `capture()` never sends events here, even ones named `$ai_*`.
+   * `$ai_tools`, and one still over it is dropped. An event PostHog refuses as too large is sent once
+   * more without them. PostHog drops an event sent here whose name doesn't start with `$ai_`.
+   * `capture()` never sends events here, even ones named `$ai_*`.
    *
    * AI events use `flushAt`, `maxBatchSize` and `flushInterval` like other events, and
    * `captureAiCompression`, `captureAiMaxQueueSize` and `captureAiRequestTimeoutMs` instead of the analytics
@@ -2308,7 +2403,7 @@ export class PostHog extends PostHogCoreBase {
    * @param properties Properties attached only to this event
    * @param options Same options as `capture()`
    * @returns The event's UUID, or `undefined` if it wasn't queued: the SDK is disabled, opted out or
-   * shut down, the name is empty, `before_send` dropped it, or it's over `captureAiMaxEventBytes` even without its AI content. Before the SDK
+   * shut down, the name is empty, `before_send` dropped it, or it's over the limit even without its AI content. Before the SDK
    * finishes initializing it returns the UUID, and those checks run once initialization completes.
    */
   captureAi(event: string, properties?: PostHogEventProperties, options?: PostHogCaptureOptions): string | undefined {
@@ -2583,7 +2678,14 @@ export class PostHog extends PostHogCoreBase {
     }
     // Consent is read at dispatch, so two queued writes converge on the current value however
     // they interleave — an unawaited optOut()/optIn() pair cannot strand native opted out.
-    const sent = this._enqueueNative('setOptOut', (plugin) => plugin.setOptOut(this.optedOut))
+    // An opt-out reaches native set up before JS even when this client didn't adopt it, such as
+    // when another project's client took native first or shutdown() came before adoption.
+    const sent = this._enqueueNative(
+      'setOptOut',
+      (plugin) => plugin.setOptOut(this.optedOut),
+      false,
+      () => this.optedOut && this._nativeSetUpBeforeJs
+    )
     // Nothing runs setup() while opted out, so consent granted at runtime has no native
     // instance to land on. The predicate is false when opted out, so optOut() self-excludes.
     if (this._isPushNativeEnabled(this._sessionReplayOptions)) {
@@ -3631,7 +3733,6 @@ export class PostHog extends PostHogCoreBase {
     this._checkTriggerGroupsScreen(sessionId, explicitStart)
     const decision = this._triggerGroupsEvaluator.evaluate(sessionId, this.getKnownFeatureFlags())
     this._registerTriggerGroupsDebugProperties(sessionId, decision)
-    this._reportTriggerGroupFlagsCalled(triggerGroups)
     return decision
   }
 
@@ -3692,66 +3793,6 @@ export class PostHog extends PostHogCoreBase {
       this._parseEventTriggers(cachedSessionReplayConfig['eventTriggers']).length === 0 ||
       this._isEventTriggerActivatedForSession(super.getSessionId())
     )
-  }
-
-  // Evaluating a group's flag counts as a flag call: one per distinct key, however many groups name it.
-  private _reportTriggerGroupFlagsCalled(triggerGroups: SessionReplayTriggerGroup[]): void {
-    const keys = new Set<string>()
-    for (const group of triggerGroups) {
-      const key = group.conditions.flag?.flag
-      if (key) {
-        keys.add(key)
-      }
-    }
-    this._reportReplayFlagsCalled(keys)
-  }
-
-  private _reportLinkedFlagCalled(linkedFlag: JsonType | undefined): void {
-    const key =
-      typeof linkedFlag === 'string' ? linkedFlag : (linkedFlag as { [key: string]: JsonType } | null)?.['flag']
-    if (typeof key === 'string' && key) {
-      this._reportReplayFlagsCalled([key])
-    }
-  }
-
-  // The report runs before_send, which can reset, opt out, or stop replay, so it waits until the current step
-  // on the replay chain has applied its decision. Shut down, opted out or stopped by then, nothing is reported:
-  // the replay evaluation that optIn() runs reports what still applies.
-  private _reportReplayFlagsCalled(keys: Iterable<string>): void {
-    const scheduled = this._pendingReplayFlagReports !== undefined
-    this._pendingReplayFlagReports ??= new Set()
-    for (const key of keys) {
-      this._pendingReplayFlagReports.add(key)
-    }
-    if (!scheduled) {
-      this._sessionReplayEvalChain = this._sessionReplayEvalChain
-        .catch(() => {})
-        .then(() => this._flushReplayFlagReports())
-    }
-  }
-
-  private _flushReplayFlagReports(): void {
-    const keys = this._pendingReplayFlagReports ?? []
-    this._pendingReplayFlagReports = undefined
-    if (this._isShutDown || this._isReplayExplicitlyStopped() || this.optedOut) {
-      return
-    }
-    for (const key of keys) {
-      try {
-        this._reportFlagCalled(key)
-      } catch (e) {
-        this._logger.warn(`Failed to report the flag call for ${key}: ${e}.`)
-      }
-    }
-  }
-
-  // A key with no value is not reported. getFeatureFlag applies the switch and the dedupe.
-  private _reportFlagCalled(key: string): void {
-    const value = this.getFeatureFlagValues()?.[key]
-    if (typeof value !== 'boolean' && typeof value !== 'string') {
-      return
-    }
-    this.getFeatureFlag(key)
   }
 
   private _isReplayConfigUnknown(
@@ -4282,7 +4323,17 @@ export class PostHog extends PostHogCoreBase {
    *
    * @remarks
    * Updates user properties that are stored with the person profile in PostHog.
-   * If `personProfiles` is set to `identified_only` and no profile exists, this will create one.
+   *
+   * If `personProfiles` is `identified_only` (the default) and the user is still anonymous, this creates a
+   * person profile and enables person processing for that user. This is stored and stays on until `reset()`,
+   * so this call and every later event from that user are processed and billed as identified events, even
+   * if they never call `identify`. This is intentional, so the properties are never lost.
+   *
+   * To keep anonymous users personless, wait until you know who the user is and pass the properties to
+   * `identify(distinctId, { $set, $set_once })`, or call this method after `identify`.
+   * To target feature flags without creating a profile, use `setPersonPropertiesForFlags`.
+   *
+   * If `personProfiles` is set to `never`, this call is ignored.
    *
    * @example
    * ```js
@@ -4331,6 +4382,11 @@ export class PostHog extends PostHogCoreBase {
    * Learn more about [identifying users](https://posthog.com/docs/product-analytics/identify)
    *
    * {@label Identification}
+   *
+   * @remarks
+   * Like {@link setPersonProperties}, under `personProfiles: 'identified_only'` this creates a person profile
+   * for an anonymous user and keeps person processing on for their later events until `reset()`.
+   * If `personProfiles` is set to `never`, this call is ignored.
    *
    * @public
    *
@@ -4424,6 +4480,13 @@ export class PostHog extends PostHogCoreBase {
     }
 
     const surveys = response.surveys
+
+    // The cached config returned after a failed fetch has no surveys field, so keep the cached surveys.
+    // After a successful fetch core has already written the survey cache.
+    if (surveys === undefined) {
+      this._logger.info('No surveys in remote config, keeping cached surveys.')
+      return
+    }
 
     // Keep an authoritative empty list distinct from an unavailable survey cache.
     if (Array.isArray(surveys)) {
@@ -4592,7 +4655,9 @@ export class PostHog extends PostHogCoreBase {
   private _enqueueNative(
     label: string,
     run: (plugin: NonNullable<typeof OptionalReactNativePlugin>) => Promise<void> | void,
-    requireInit: boolean = false
+    requireInit: boolean = false,
+    // Runs the command on native that isn't initialized from JS when this answers true at dispatch.
+    runUninitialized?: () => boolean
   ): Promise<void> {
     const next = this._nativeChain
       .catch(() => {})
@@ -4605,8 +4670,14 @@ export class PostHog extends PostHogCoreBase {
         // success that registered nothing. _initPromise first: it is what assigns the eval
         // chain, so until it settles the chain is still its initial resolved value.
         await this._initPromise.catch(() => {})
+        // Assigned by init, so read only after _initPromise. Adopting native set up before JS
+        // initializes it, so a command issued meanwhile must wait for it rather than be skipped.
+        await raceWithTimeout(
+          this._earlyNativeDetect.catch(() => {}),
+          NATIVE_CALL_TIMEOUT_MS
+        )
         await this._sessionReplayEvalChain.catch(() => {})
-        if (!this._isNativePluginInitialized()) {
+        if (!this._isNativePluginInitialized() && !runUninitialized?.()) {
           if (!requireInit) {
             return
           }
@@ -4682,6 +4753,7 @@ export class PostHog extends PostHogCoreBase {
       this._sessionReplayNativeInitialized ||
       this._nativeErrorTrackingInitialized ||
       this._pushNativeInitialized ||
+      this._earlyNativeAdoptedInitialized ||
       this._fatalJsCaptureNativeInitialized
     )
   }
@@ -4730,6 +4802,7 @@ export class PostHog extends PostHogCoreBase {
     const enableNativeErrorTracking = nativeErrorAutocapture.nativeCrashes || nativeErrorAutocapture.androidNdkCrashes
     const enablePush = this._isPushNativeEnabled(options, forcePush)
     const enableFatalJsCapture = this._isFatalJsCaptureNativeEnabled()
+    const enableAdopt = this._adoptsEarlyNative()
 
     // Session replay has no macOS backend — the native plugin no-ops its recording controls there.
     // Skip it in JS so we don't mark replay initialized or log a false "started" while nothing records.
@@ -4741,7 +4814,7 @@ export class PostHog extends PostHogCoreBase {
       enableSessionReplay = false
     }
 
-    if (!enableSessionReplay && !enableNativeErrorTracking && !enablePush && !enableFatalJsCapture) {
+    if (!enableSessionReplay && !enableNativeErrorTracking && !enablePush && !enableFatalJsCapture && !enableAdopt) {
       return true
     }
 
@@ -4779,7 +4852,9 @@ export class PostHog extends PostHogCoreBase {
       (!enableSessionReplay || this._sessionReplayNativeInitialized) &&
       (!enableNativeErrorTracking || this._nativeErrorTrackingInitialized) &&
       (!enablePush || this._pushNativeInitialized) &&
-      (!enableFatalJsCapture || this._fatalJsCaptureNativeInitialized)
+      (!enableFatalJsCapture || this._fatalJsCaptureNativeInitialized) &&
+      // Any earlier setup() from this client already adopted the running instance.
+      (!enableAdopt || this._isNativePluginInitialized())
     ) {
       return true
     }
@@ -4852,7 +4927,9 @@ export class PostHog extends PostHogCoreBase {
       : getRemoteConfigNumber(cachedRemoteConfig?.sessionRecording, 'sampleRate')
 
     const captureLog = localCaptureLog && remoteConsoleLogEnabled
-    const captureNetworkTelemetry = localCaptureNetworkTelemetry && remoteNetworkTimingEnabled
+    // On Android the native SDK applies the remote value itself.
+    const networkTimingAllowed = Platform.OS === 'android' || remoteNetworkTimingEnabled
+    const captureNetworkTelemetry = localCaptureNetworkTelemetry && networkTimingAllowed
 
     const localSampleRateValid =
       localSampleRate === undefined ? undefined : isValidSampleRate(localSampleRate) ? localSampleRate : undefined
@@ -4872,7 +4949,7 @@ export class PostHog extends PostHogCoreBase {
     if (localCaptureLog && !remoteConsoleLogEnabled) {
       this._logger.info('captureLog disabled by remote config (consoleLogRecordingEnabled=false).')
     }
-    if (localCaptureNetworkTelemetry && !remoteNetworkTimingEnabled) {
+    if (localCaptureNetworkTelemetry && !networkTimingAllowed) {
       this._logger.info('captureNetworkTelemetry disabled by remote config (capturePerformance.network_timing=false).')
     }
     if (localSampleRate !== undefined && localSampleRateValid === undefined) {
@@ -4943,7 +5020,7 @@ export class PostHog extends PostHogCoreBase {
     // deprecated that option to a no-op. Replay the app enabled counts even when this setup leaves it
     // off (a first launch still waiting on the config): native's linked flag needs those flags.
     const pushOnlyInit =
-      (enablePush || enableFatalJsCapture) &&
+      (enablePush || enableFatalJsCapture || enableAdopt) &&
       !enableSessionReplay &&
       !this._isEnableSessionReplay() &&
       !enableNativeErrorTracking
@@ -4959,6 +5036,9 @@ export class PostHog extends PostHogCoreBase {
       // Consent is persisted JS-side; without this the native SDK defaults to opted-in and
       // would keep registering a device token after optOut().
       optOut: this.optedOut,
+      // Native stores consent for early setup on the next launch. A memory-only opt-in must not
+      // outlive the session when the next launch's client starts opted out.
+      persistOptIn: !(this._persistence === 'memory' && this._defaultOptIn === false),
       preloadFeatureFlags: !pushOnlyInit,
       // Native-sent requests (session replay, crash uploads) bypass the JS request path,
       // so the configured headers are passed through to the native plugin as well.
@@ -5055,6 +5135,9 @@ export class PostHog extends PostHogCoreBase {
         this._fatalJsCaptureNativeInitialized = true
         this._logger.info('Native durable capture for fatal JavaScript exceptions started.')
       }
+      if (enableAdopt) {
+        this._earlyNativeAdoptedInitialized = true
+      }
       return true
     } catch (e) {
       if (nativeSessionOwner === this && !this._isNativePluginInitialized()) {
@@ -5119,6 +5202,7 @@ export class PostHog extends PostHogCoreBase {
     const enableNativeErrorTracking = this._isAutocaptureNativeErrors(options)
     const enablePush = this._isPushNativeEnabled(options)
     const enableFatalJsCapture = this._isFatalJsCaptureNativeEnabled()
+    const enableAdopt = this._adoptsEarlyNative()
     // On the re-arm path (flags reloaded after identify/reset) cachedRemoteConfig
     // isn't passed in, so fall back to the persisted remote config for capture gating.
     const remoteConfig =
@@ -5195,7 +5279,7 @@ export class PostHog extends PostHogCoreBase {
           await this._syncNativeMinimumDuration(null)
         }
       }
-      if (enableNativeErrorTracking || enablePush || enableFatalJsCapture) {
+      if (enableNativeErrorTracking || enablePush || enableFatalJsCapture || enableAdopt) {
         await this.initializeNativePlugin(options, remoteConfig, false)
       }
       const request = this._manualRecordingStartRequest
@@ -5261,7 +5345,6 @@ export class PostHog extends PostHogCoreBase {
       // an unfired trigger blocks recording exactly like an unsatisfied linked flag (restrictive AND).
       const eventTriggers = this._parseEventTriggers(cachedSessionReplayConfig['eventTriggers'])
       this._sessionReplayEventTriggers = eventTriggers
-      this._reportLinkedFlagCalled(cachedSessionReplayConfig['linkedFlag'])
 
       if (eventTriggers.length > 0) {
         const activated = this._areV1EventTriggersOpen(cachedSessionReplayConfig)
@@ -5311,7 +5394,7 @@ export class PostHog extends PostHogCoreBase {
         await this._syncNativeMinimumDuration(triggerGroupsDecision)
       }
       this._sessionReplayStartFailed = false
-      if (enableNativeErrorTracking || enablePush || enableFatalJsCapture) {
+      if (enableNativeErrorTracking || enablePush || enableFatalJsCapture || enableAdopt) {
         await this.initializeNativePlugin(options, remoteConfig, false)
       }
       return
@@ -5374,7 +5457,7 @@ export class PostHog extends PostHogCoreBase {
         await this._syncNativeMinimumDuration(triggerGroupsDecision)
       }
 
-      if (enableNativeErrorTracking || enablePush || enableFatalJsCapture) {
+      if (enableNativeErrorTracking || enablePush || enableFatalJsCapture || enableAdopt) {
         await this.initializeNativePlugin(options, remoteConfig, false)
       }
     }

@@ -1,6 +1,6 @@
 {
   "name": "@posthog/nextjs-config",
-  "version": "1.14.2",
+  "version": "2.0.1",
   "bugs": {
     "url": "https://github.com/PostHog/posthog-js/issues"
   },
@@ -48,7 +48,6 @@
   },
   "license": "MIT",
   "dependencies": {
-    "hog": "catalog:",
     "@posthog/plugin-utils": "workspace:^",
     "@posthog/webpack-plugin": "workspace:^",
     "semver": "^7.8.5"
@@ -70,6 +69,11 @@
   "peerDependencies": {
     "next": ">12.1.0",
     "posthog-js": ">=1.438.5"
+  },
+  "peerDependenciesMeta": {
+    "posthog-js": {
+      "optional": true
+    }
   },
   "files": [
     "dist/"

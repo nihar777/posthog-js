@@ -77,6 +77,7 @@ import {
   parsedFlagRecordOf,
   readFlagRecords,
 } from './flags-response'
+import { resolveAiTraceSampleRate, sampleAiTraceEvent } from './ai-trace-sampling'
 import {
   applyFlagEventCapture,
   buildConfigVersion2FlagEvents,
@@ -95,12 +96,12 @@ import ErrorTracking from './extensions/error-tracking'
 import { getActiveTraceProperties } from './extensions/error-tracking/trace-context'
 import { PostHogMemoryStorage } from './storage-memory'
 import { ContextData, ContextOptions, IPostHogContext } from './extensions/context/types'
-import { V1CaptureSender, type V1CaptureSenderConfig } from '@posthog/core/capture-v1'
+import { AiEventCap, V1CaptureSender, type V1CaptureSenderConfig } from '@posthog/core/capture-v1'
 import { AI_CAPTURE_ENDPOINT, ANALYTICS_CAPTURE_ENDPOINT, type CaptureEndpoint } from '@posthog/core/capture-v1'
 import type { CaptureError } from '@posthog/core/capture-v1'
 import { RemoteConfigPayloadError } from './remote-config-errors'
 import { CaptureLane, type CaptureLaneConfig } from './capture-lane/lane'
-import { AI_MAX_PROPERTIES_BYTES, ANALYTICS_MAX_EVENT_BYTES, CAPTURE_BATCH_TARGET_BYTES } from './capture-lane/limits'
+import { ANALYTICS_MAX_EVENT_BYTES, CAPTURE_BATCH_TARGET_BYTES } from './capture-lane/limits'
 import { type CaptureSettings, resolveCaptureSettings } from './capture-lane/settings'
 import { type CaptureCompressor, resolveCaptureCodec, webCompressor } from '@posthog/core/capture-v1'
 import { canonicalizeUuid, eventUuidv7 } from '@posthog/core/capture-v1'
@@ -122,15 +123,43 @@ import { DEFAULT_EMAIL_REQUEST_MAX_RETRIES, DEFAULT_EMAIL_REQUEST_TIMEOUT_MS, Em
 import type { Emails } from './emails/types'
 import { resolveNodeLogsConfig } from './logs-config'
 
-// Standard local evaluation rate limit is 600 per minute (10 per second),
-// so the fastest a poller should ever be set is 100ms.
-const MINIMUM_POLLING_INTERVAL = 100
+const MINIMUM_POLLING_INTERVAL = 5 * 1000
+// setTimeout fires after 1ms for any delay above this, which would defeat the minimum.
+const MAXIMUM_POLLING_INTERVAL = 2147483647
+// The end of an exit flush's budget kept for cancelled sends to hand their records back to the queues.
+const EXIT_FLUSH_SETTLE_MS = 500
 const THIRTY_SECONDS = 30 * 1000
 const MAX_CACHE_SIZE = 50 * 1000
 
 const WAITUNTIL_DEBOUNCE_MS = 50
 const WAITUNTIL_MAX_WAIT_MS = 500
 const DEFAULT_NODE_HOST = 'https://us.i.posthog.com'
+
+// Returns null when automatic polling is disabled (null or 0).
+function resolveFeatureFlagsPollingInterval(
+  interval: number | null | undefined,
+  warn: (message: string) => void
+): number | null {
+  if (interval === null || interval === 0) {
+    return null
+  }
+  if (typeof interval !== 'number' || Number.isNaN(interval)) {
+    return THIRTY_SECONDS
+  }
+  if (interval < MINIMUM_POLLING_INTERVAL) {
+    warn(
+      `featureFlagsPollingInterval ${interval}ms is below the minimum, so it was raised to ${MINIMUM_POLLING_INTERVAL}ms. Set it to 0 or null to disable automatic polling.`
+    )
+    return MINIMUM_POLLING_INTERVAL
+  }
+  if (interval > MAXIMUM_POLLING_INTERVAL) {
+    warn(
+      `featureFlagsPollingInterval ${interval}ms is above the maximum timer delay, so it was lowered to ${MAXIMUM_POLLING_INTERVAL}ms. Set it to 0 or null to disable automatic polling.`
+    )
+    return MAXIMUM_POLLING_INTERVAL
+  }
+  return interval
+}
 
 // Process-wide dedup for deprecation warnings — without this, calling a deprecated
 // method in a loop would spam logs. Matches Python's `warnings.warn` default-dedup behavior.
@@ -514,8 +543,14 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
   // Created on first use, so a client that never calls captureAi has no AI lane.
   private readonly _captureLanes = new Map<CaptureEndpoint, CaptureLane>()
   private readonly _captureSettings: CaptureSettings
+  private readonly _aiEventCap: AiEventCap
+  private readonly _aiTraceSampleRate: number | undefined
   private _emails?: EmailSender
   private _isShutdown = false
+  // Batches and events delivered when the last exit flush started. Undefined until the first one.
+  private _deliveredAtLastExitFlush?: number
+  // Capture lanes without a flush timer that hold queued events.
+  private _lanesHoldingWithoutTimer = 0
   /** Whether this client captures full AI content: see `enableFullAiCapture` in `PostHogOptions`. */
   public readonly enableFullAiCapture: boolean
   /** Whether PostHog AI integrations redact content: see `privacyMode` in `PostHogOptions`. */
@@ -636,16 +671,22 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
     this._captureSettings = resolveCaptureSettings(normalizedOptions, (message) =>
       console.error(`[PostHog] ${message}`)
     )
+    // console.warn, not this._logger: the logger only prints in debug mode.
+    this._aiEventCap = new AiEventCap(this._captureSettings.ai.maxEventBytes, (message) =>
+      console.warn(`[PostHog] ${message}`)
+    )
+    this._aiTraceSampleRate = resolveAiTraceSampleRate(normalizedOptions.aiTraceSampleRate, (message) =>
+      console.warn(`[PostHog] ${message}`)
+    )
     this.enableFullAiCapture = normalizedOptions.enableFullAiCapture === true
     this.privacyMode = normalizedOptions.privacyMode === true
     this.context = this.initializeContext()
 
-    this.options.featureFlagsPollingInterval =
-      typeof normalizedOptions.featureFlagsPollingInterval === 'number'
-        ? Math.max(normalizedOptions.featureFlagsPollingInterval, MINIMUM_POLLING_INTERVAL)
-        : normalizedOptions.featureFlagsPollingInterval === null
-          ? null
-          : THIRTY_SECONDS
+    // console.warn, not this._logger: the logger only prints in debug mode, and the interval is changed.
+    this.options.featureFlagsPollingInterval = resolveFeatureFlagsPollingInterval(
+      normalizedOptions.featureFlagsPollingInterval,
+      (message) => console.warn(`[PostHog] ${message}`)
+    )
 
     if (typeof normalizedOptions.waitUntilDebounceMs === 'number') {
       this.options.waitUntilDebounceMs = Math.max(normalizedOptions.waitUntilDebounceMs, 0)
@@ -665,6 +706,11 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
       const shouldEnableLocalEvaluation = normalizedOptions.enableLocalEvaluation !== false
 
       if (shouldEnableLocalEvaluation) {
+        if (this.options.featureFlagsPollingInterval === null) {
+          console.warn(
+            '[PostHog] Automatic feature flag definition polling is disabled (featureFlagsPollingInterval is 0 or null). Definitions refresh only when you call reloadFeatureFlags().'
+          )
+        }
         this.featureFlagsPoller = new FeatureFlagsPoller({
           pollingInterval: this.options.featureFlagsPollingInterval,
           personalApiKey: normalizedOptions.personalApiKey,
@@ -693,7 +739,19 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
     this.errorTracking = new ErrorTracking(this, normalizedOptions, this._logger)
     this._distinctIdHasSentFlagCalls = new Map()
     this.maxCacheSize = normalizedOptions.maxCacheSize || MAX_CACHE_SIZE
+    if (!this.disabled) {
+      this.registerExitFlush()
+    }
   }
+
+  /** Arranges to send what is still queued when the process exits on its own. Only the Node entrypoint can. */
+  protected registerExitFlush(): void {}
+
+  /**
+   * Keeps the client alive for the exit flush while a capture lane without a flush timer holds events, since no timer
+   * does. Only the Node entrypoint has an exit flush.
+   */
+  protected holdForExitFlush(_holding: boolean): void {}
 
   /** Queues the event on its capture lane instead of the core queue. */
   protected override enqueue(
@@ -1033,16 +1091,23 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
           fetch: (url, fetchOptions) => this.fetch(url, fetchOptions),
           onError: (error, summary) => this._reportCaptureLoss([error], summary),
           compress: (payload, codec) => compressor.compress(payload, codec),
+          onMaxEventBytes: endpoint === AI_CAPTURE_ENDPOINT ? (value) => this._aiEventCap.observe(value) : undefined,
         }),
         onLocalDrops: (errors, summary) => this._reportCaptureLoss(errors, summary),
         onError: (error) => this._events.emit('error', error),
         onFlush: (messages) => this._events.emit('flush', messages),
-        onAiContentRemoved: (event, bytesBeforeRemoval, bytesAfterRemoval, limit) =>
+        onAiContentRemoved: (event, bytesBeforeRemoval, bytesAfterRemoval, limit) => {
+          const over = limit === undefined ? 'too large for PostHog' : `over the ${limit} byte limit for AI events`
           // console.warn, not this._logger: the logger only prints in debug mode. Names and sizes only, never content.
           console.warn(
-            `[PostHog] Event ${event} has ${bytesBeforeRemoval} bytes of properties, over the ${limit} byte limit for AI events, so it is sent without its content (${bytesAfterRemoval} bytes)`
-          ),
+            `[PostHog] Event ${event} has ${bytesBeforeRemoval} bytes of properties, ${over}, so it is sent without its content (${bytesAfterRemoval} bytes)`
+          )
+        },
         onBackgroundFlush: (flush) => this._onLaneBackgroundFlush(flush),
+        onHoldingWithoutTimer: (holding) => {
+          this._lanesHoldingWithoutTimer += holding ? 1 : -1
+          this.holdForExitFlush(this._lanesHoldingWithoutTimer > 0)
+        },
         logger: this._logger,
       })
       this._captureLanes.set(endpoint, lane)
@@ -1064,7 +1129,7 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
         ? this._captureSettings.ai.maxQueueSize
         : Math.max(this.flushAt, this.options.maxQueueSize ?? 10000),
       targetBatchBytes: CAPTURE_BATCH_TARGET_BYTES,
-      maxEventBytes: isAi ? AI_MAX_PROPERTIES_BYTES : ANALYTICS_MAX_EVENT_BYTES,
+      maxEventBytes: isAi ? () => this._aiEventCap.limit() : () => ANALYTICS_MAX_EVENT_BYTES,
       maxEventBytesOf: isAi ? 'properties' : 'event',
       removeAiContentWhenTooLarge: isAi,
     }
@@ -1786,6 +1851,10 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
     const uuid = this._canonicalEventUuid(props.uuid)
     if (uuid !== props.uuid) {
       props = { ...props, uuid }
+    }
+    if (!immediate) {
+      // Prepare can wait on I/O (sampling hash, `/flags`), and the debounced flush awaits pending prepares.
+      this.scheduleDebouncedFlush()
     }
     return this.addPendingPromise(
       this._prepareEventMessage(props, prepareOptions)
@@ -4157,6 +4226,11 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
     // ~1000ms by giving each phase a fresh full timeout.
     const shutdownDeadlineMs = Date.now() + (shutdownTimeoutMs ?? 30000)
     this._isShutdown = true
+    // An exit flush past its deadline must not cancel what shutdown sends.
+    this.resumeOtlpSends()
+    for (const lane of this._captureLanes.values()) {
+      lane.endDrain()
+    }
     // Sends that started before shutdown keep running alongside the flushes below, within the same budget.
     const emailsDrained = this._emails?.drain()
     // Logs drain alongside the other pipelines rather than ahead of them, so a stalled
@@ -4193,7 +4267,11 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
     // Cancel any pending debounced flush — shutdown will flush directly.
     const resolve = this._consumeWaitUntilCycle()
 
-    await this.featureFlagsPoller?.stopPoller(shutdownTimeoutMs)
+    // Runs alongside the flushes below, so waiting for a flag load in progress can't use up the budget for events.
+    // Settled straight away, so a failure is never an unhandled rejection while the flushes run.
+    const pollerStopped = this.featureFlagsPoller
+      ?.stopPoller(Math.max(0, shutdownDeadlineMs - Date.now()))
+      .catch((error) => this._events.emit('error', error))
     this.errorTracking.shutdown()
     if (this._metrics) {
       // Send whatever is aggregated in the current window, then clear the flush
@@ -4233,9 +4311,89 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
       }
       await emailsSettled
       await logsDrained
+      await pollerStopped
       this._distinctIdHasSentFlagCalls.clear()
       this._experimentExposuresReported.clear()
       resolve?.()
+    }
+  }
+
+  /** Events, and logs, metrics and traces batches, the endpoints have accepted. */
+  private _deliveredCount(): number {
+    let delivered = this.otlpBatchesSent
+    for (const lane of this._captureLanes.values()) {
+      delivered += lane.accepted
+    }
+    return delivered
+  }
+
+  /** Events, log records, metric series and spans waiting to be sent. */
+  private _pendingCount(): number {
+    let count =
+      (this._logs?._pendingCount ?? 0) + (this._metrics?._pendingCount ?? 0) + (this._traces?._pendingCount ?? 0)
+    for (const lane of this._captureLanes.values()) {
+      count += lane.length
+    }
+    return count
+  }
+
+  /**
+   * Sends what is queued, as a process ends on its own, without stopping the client: Node can still run more work
+   * after `beforeExit`. At `deadlineMs` the sends still in flight are cancelled and their records stay queued, so
+   * retries can't hold the process open. After the first, it runs only when something was delivered since the last
+   * one started, so a failing endpoint can't make each `beforeExit` start another, even when an `'error'` listener
+   * captures each failure. Skips a queue the endpoint asked to wait, and anything once the user opted out.
+   * Never rejects.
+   */
+  protected async flushBeforeExit(deadlineMs: number): Promise<void> {
+    let deadlineTimer: ReturnType<typeof safeSetTimeout> | undefined
+    let drained: CaptureLane[] = []
+    let cancelled = false
+    try {
+      if (this.optedOut || this._pendingCount() === 0) {
+        return
+      }
+      const delivered = this._deliveredCount()
+      if (this._deliveredAtLastExitFlush !== undefined && delivered === this._deliveredAtLastExitFlush) {
+        return
+      }
+      this._deliveredAtLastExitFlush = delivered
+      // Sends stop early enough that settling still ends by `deadlineMs`.
+      const sendDeadlineMs = deadlineMs - EXIT_FLUSH_SETTLE_MS
+      drained = [...this._captureLanes.values()]
+      const logFailure = (error: unknown): void => this._logger.error('Failed to send queued data before exit:', error)
+      const flushes = Promise.all(
+        [
+          ...drained.map((lane) => lane.drain(sendDeadlineMs)),
+          // flushInBackground, not flush: it re-arms the logs timer for what stays queued.
+          this._logs?.throttled ? undefined : this._logs?.flushInBackground(),
+          // flushCoalesced, not flush: it starts nothing while a failed send is backing off.
+          this._metrics?.flushCoalesced(),
+          this._traces?.throttled ? undefined : this._traces?.flush(),
+        ].map((flush) => flush?.catch(logFailure))
+      )
+      const deadline = new Promise<'deadline'>((resolve) => {
+        deadlineTimer = safeSetTimeout(() => resolve('deadline'), Math.max(0, sendDeadlineMs - Date.now()))
+      })
+      if ((await Promise.race([flushes, deadline])) === 'deadline' && !this._isShutdown) {
+        cancelled = true
+        this.cancelOtlpSends(new Error('PostHog exit flush deadline reached'))
+        // Cancelled sends settle at once, and what they return to the queues counts as left over.
+        await raceWithTimeout(flushes, Math.max(0, deadlineMs - Date.now()))
+      }
+    } catch (error) {
+      this._logger.error('Failed to send queued data before exit:', error)
+    } finally {
+      clearTimeout(deadlineTimer)
+      if (cancelled) {
+        this.resumeOtlpSends()
+      }
+      // A shutdown that started meanwhile owns the lanes' abort timers.
+      if (!this._isShutdown) {
+        for (const lane of drained) {
+          lane.endDrain()
+        }
+      }
     }
   }
 
@@ -4613,7 +4771,7 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
    * @remarks
    * The result has the same shape as the message passed in: `options` holds the event's options
    * after every layer filled them, and `uuid`, `timestamp` and `disableGeoip` are top-level fields.
-   * Rejects with `null` when `beforeSend` drops the event.
+   * Rejects with `null` when `beforeSend` or `aiTraceSampleRate` drops the event.
    *
    * @example
    * ```ts
@@ -4696,6 +4854,10 @@ export abstract class PostHogBackendClient extends PostHogCoreStateless implemen
 
     if (!prepareOptions.forOptedOutVisitor) {
       fillProperties(eventProperties, [contextProperties, globalProperties], prepareOptions.callOnlyProperties)
+    }
+    if (!(await sampleAiTraceEvent(event, eventProperties, this._aiTraceSampleRate))) {
+      this._logger.info(`Event '${event}' was dropped by aiTraceSampleRate`)
+      return Promise.reject(null)
     }
     fillProperties(eventProperties, [
       await this._sdkEventProperties(

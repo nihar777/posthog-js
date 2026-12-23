@@ -81,7 +81,7 @@ The optional `@posthog/react-native-plugin` package needs `posthog-ios`. Choose 
 
 | Path                       | Requirements                                                                                             | Setup                                                                                                                         |
 | -------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| CocoaPods                  | React Native 0.75 or later and Xcode 26 or later                                                         | Run `pod install` in `ios`. The plugin podspec resolves `posthog-ios` 4.0 through Swift Package Manager. This is the default. |
+| CocoaPods                  | React Native 0.75 or later and Xcode 26.3 or later                                                       | Run `pod install` in `ios`. The plugin podspec resolves `posthog-ios` 4.0 through Swift Package Manager. This is the default. |
 | Full Swift Package Manager | `@posthog/react-native-plugin` 3.0 or later, Xcode 26 or later, and an iOS 15 or later deployment target | Run `npx react-native spm add --deintegrate --yes` in `ios`. Don't run `pod install`.                                         |
 
 The full path uses React Native's experimental integration without CocoaPods. Every native dependency in your app must support it. `--deintegrate` removes CocoaPods from the iOS project, so commit or back up the project first. PostHog verifies this path with an iOS-only React Native 0.87.1 app and React Native Community CLI 20.2.0. It is not verified with Expo.
@@ -91,6 +91,10 @@ Both paths need an iOS 15 or later deployment target.
 ## Minimum versions
 
 - `disableRemoteFeatureFlags` needs 4.49.0 or later.
+
+## App store privacy forms
+
+Releasing on the App Store or Google Play? See [what the stores ask for](https://posthog.com/docs/session-replay/store-privacy-details), including which data types to declare for PostHog.
 
 ## Upgrade from an older major
 

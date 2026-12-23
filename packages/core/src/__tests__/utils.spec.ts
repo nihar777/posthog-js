@@ -7,6 +7,8 @@ import {
   currentTimestamp,
   raceWithTimeout,
   trySafe,
+  containsAnyCreditCardNumber,
+  removeCreditCardNumbers,
 } from '@/utils'
 
 describe('utils', () => {
@@ -157,5 +159,37 @@ describe('utils', () => {
       vi.setSystemTime(new Date('2022-01-01'))
       expect(currentISOTime()).toEqual('2022-01-01T00:00:00.000Z')
     })
+  })
+  describe('credit card numbers', () => {
+    it.each([
+      '2221000000000009',
+      '2229000000000001',
+      '2230000000000008',
+      '2299000000000006',
+      '2300000000000003',
+      '2699000000000002',
+      '2700000000000009',
+      '2719000000000008',
+      '2720000000000005',
+      '2221 0000 0000 0009',
+    ])('recognizes Mastercard 2-series BIN %s', (cardNumber) => {
+      expect(containsAnyCreditCardNumber(cardNumber)).toBe(true)
+      expect(removeCreditCardNumbers(cardNumber)).not.toBe(cardNumber)
+    })
+
+    it.each(['2220000000000000', '2721000000000004'])(
+      'does not recognize Mastercard BIN outside 2221-2720: %s',
+      (cardNumber) => {
+        expect(containsAnyCreditCardNumber(cardNumber)).toBe(false)
+        expect(removeCreditCardNumbers(cardNumber)).toBe(cardNumber)
+      }
+    )
+
+    it.each(['2220 0000 0000 0000', '2721 0000 0000 0004'])(
+      'keeps grouped card number outside Mastercard BIN range: %s',
+      (cardNumber) => {
+        expect(removeCreditCardNumbers(cardNumber)).toBe(cardNumber)
+      }
+    )
   })
 })
