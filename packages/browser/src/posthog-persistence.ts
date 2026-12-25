@@ -40,7 +40,11 @@ import {
     USER_STATE_ANONYMOUS,
     USER_STATE_IDENTIFIED,
 } from './constants'
-import { getPersistenceKeyPolicy, PERSISTENCE_STORAGE_GROUPS, PersistenceStorageGroup } from './persistence-key-policy'
+import {
+    getRuntimePersistenceKeyPolicy,
+    PERSISTENCE_STORAGE_GROUPS,
+    PersistenceStorageGroup,
+} from './persistence-key-policy'
 
 // The "freshness" key each split group stamps when its server payload is
 // (re)loaded. A group entry carrying an older timestamp than the main blob is a
@@ -83,6 +87,13 @@ const MAX_COOKIE_PERSON_INFO_FIELD_SIZE = 1000
 
 const truncateForCookie = (value: string): string => {
     // Persistence JSON-stringifies and URI-encodes this value, so raw character count is not its cookie size.
+    if (
+        value.length <= MAX_COOKIE_PERSON_INFO_FIELD_SIZE &&
+        encodeURIComponent(JSON.stringify(value).slice(1, -1)).length <= MAX_COOKIE_PERSON_INFO_FIELD_SIZE
+    ) {
+        return value
+    }
+
     let result = ''
     let encodedLength = 0
     for (const character of value) {
@@ -216,7 +227,7 @@ const isArrayContentsEqual = (arr1: readonly string[], arr2: readonly string[]):
 
 const clearStaleEventProperties = (props: Properties, cookieProperties: Properties): void => {
     each(props, (_value, key) => {
-        const policy = getPersistenceKeyPolicy(key)
+        const policy = getRuntimePersistenceKeyPolicy(key)
         if ((!policy || policy.exposure === 'event') && !Object.prototype.hasOwnProperty.call(cookieProperties, key)) {
             delete props[key]
         }
@@ -474,7 +485,7 @@ export class PostHogPersistence {
     private _mergeCrossTabFeatureFlagProperties(nextEntry: Properties, slot: StorageSlot, notify: boolean): boolean {
         let changed = false
         CROSS_TAB_FEATURE_FLAG_KEYS.forEach((prop) => {
-            const group = getPersistenceKeyPolicy(prop)?.storageGroup
+            const group = getRuntimePersistenceKeyPolicy(prop)?.storageGroup
             if (
                 (slot === MAIN_STORAGE_SLOT && this._splitStorage && group) ||
                 (slot !== MAIN_STORAGE_SLOT && group !== slot)
@@ -566,9 +577,16 @@ export class PostHogPersistence {
             return
         }
         try {
-            const expected = JSON.stringify(
-                getCookiePersistedProperties(props, this._config.cookie_persisted_properties || [])
-            )
+            const cookieProperties = getCookiePersistedProperties(props, this._config.cookie_persisted_properties || [])
+            // The store writes no cookie for an empty set, so there is nothing of ours to read back.
+            if (isEmptyObject(cookieProperties)) {
+                return
+            }
+            const expected = JSON.stringify(cookieProperties)
+            // The snapshot ends as `expected` whatever the cookie holds, so skip reading it back.
+            if (expected === this._lastSeenMetaIdentifierCookieValue) {
+                return
+            }
             const current = cookieStore._get(this._name) || undefined
             if (current === expected) {
                 this._lastSeenMetaIdentifierCookieValue = current
@@ -630,7 +648,7 @@ export class PostHogPersistence {
                     const mainCarriesGroup =
                         mainChanged &&
                         CROSS_TAB_FEATURE_FLAG_KEYS.some(
-                            (key) => getPersistenceKeyPolicy(key)?.storageGroup === group && key in mainFallback
+                            (key) => getRuntimePersistenceKeyPolicy(key)?.storageGroup === group && key in mainFallback
                         )
                     if (groupValue === groupState.storageValue && !mainCarriesGroup) {
                         return
@@ -658,7 +676,7 @@ export class PostHogPersistence {
 
     private _setCrossTabFeatureFlagChangesPending(key: string, changes: Set<string> | true): void {
         this._pendingCrossTabFeatureFlagChanges.set(key, changes)
-        const policy = getPersistenceKeyPolicy(key)
+        const policy = getRuntimePersistenceKeyPolicy(key)
         if (!policy?.volatile) {
             const group = this._splitStorage ? policy?.storageGroup : undefined
             this._slotWriteState(group || MAIN_STORAGE_SLOT).fingerprint = undefined
@@ -681,7 +699,7 @@ export class PostHogPersistence {
             const mainEntry = parseStorageValue(mainValue)
             this._slotWriteState(MAIN_STORAGE_SLOT).storageValue = mainValue
             CROSS_TAB_FEATURE_FLAG_KEYS.forEach((key) => {
-                const group = this._splitStorage ? getPersistenceKeyPolicy(key)?.storageGroup : undefined
+                const group = this._splitStorage ? getRuntimePersistenceKeyPolicy(key)?.storageGroup : undefined
                 const groupValue = group ? localStore._get(this._groupEntryName(group)) : null
                 if (group) {
                     const groupState = this._slotWriteState(group)
@@ -741,7 +759,7 @@ export class PostHogPersistence {
         let durableValue = previousValue
         if (this._splitStorageEligible) {
             try {
-                const group = this._splitStorage ? getPersistenceKeyPolicy(key)?.storageGroup : undefined
+                const group = this._splitStorage ? getRuntimePersistenceKeyPolicy(key)?.storageGroup : undefined
                 const storageKey = group ? this._groupEntryName(group) : this._name
                 durableValue = parseStorageValue(localStore._get(storageKey))[key]
             } catch {}
@@ -1158,7 +1176,7 @@ export class PostHogPersistence {
         const p: Properties = {}
 
         each(this.props, (v, k) => {
-            const policy = getPersistenceKeyPolicy(k)
+            const policy = getRuntimePersistenceKeyPolicy(k)
 
             if (!policy || policy.exposure === 'event') {
                 if (policy?.shouldSkipFromEventProperties?.(v)) {
@@ -1243,7 +1261,7 @@ export class PostHogPersistence {
                 // localStorage slot before a future load can restore it again.
                 const affectedGroups = new Set<PersistenceStorageGroup>()
                 COOKIE_IDENTITY_BOUND_LOCAL_PROPERTIES.forEach((key) => {
-                    const group = getPersistenceKeyPolicy(key)?.storageGroup
+                    const group = getRuntimePersistenceKeyPolicy(key)?.storageGroup
                     if (group) {
                         affectedGroups.add(group)
                     }
@@ -1254,7 +1272,7 @@ export class PostHogPersistence {
                     }
                     const groupProps: Properties = {}
                     each(this.props, (value, key) => {
-                        if (getPersistenceKeyPolicy(key)?.storageGroup === group) {
+                        if (getRuntimePersistenceKeyPolicy(key)?.storageGroup === group) {
                             groupProps[key] = value
                         }
                     })
@@ -1336,7 +1354,7 @@ export class PostHogPersistence {
     // Checked before the group entry is merged in, so it sees only the main blob's
     // own keys (sibling groups carry a different storageGroup and never match).
     private _mainCarriesGroupKey(group: PersistenceStorageGroup): boolean {
-        return Object.keys(this.props).some((key) => getPersistenceKeyPolicy(key)?.storageGroup === group)
+        return Object.keys(this.props).some((key) => getRuntimePersistenceKeyPolicy(key)?.storageGroup === group)
     }
 
     private _groupEntryIsStale(group: PersistenceStorageGroup, groupEntry: Properties): boolean {
@@ -1381,7 +1399,7 @@ export class PostHogPersistence {
             if (this._metaIdentifierChangePending.has(prop)) {
                 return
             }
-            const group = this._splitStorage ? getPersistenceKeyPolicy(prop)?.storageGroup : undefined
+            const group = this._splitStorage ? getRuntimePersistenceKeyPolicy(prop)?.storageGroup : undefined
             const entry = group ? localStore._parse(this._groupEntryName(group)) : readMainEntry()
             if (entry && prop in entry) {
                 this._setProp(prop, entry[prop], false)
@@ -1581,7 +1599,7 @@ export class PostHogPersistence {
             this._localIdentityChangePending = false
             this._metaIdentifierChangePending.clear()
             CROSS_TAB_FEATURE_FLAG_KEYS.forEach((key) => {
-                if (!getPersistenceKeyPolicy(key)?.storageGroup) {
+                if (!getRuntimePersistenceKeyPolicy(key)?.storageGroup) {
                     this._pendingCrossTabFeatureFlagChanges.delete(key)
                 }
             })
@@ -1596,7 +1614,7 @@ export class PostHogPersistence {
             // we keep writing it (even when empty) so a later clear actually lands.
             if (isEmptyObject(groupProps) && !this._slotState[group]?.persisted) {
                 CROSS_TAB_FEATURE_FLAG_KEYS.forEach((key) => {
-                    if (getPersistenceKeyPolicy(key)?.storageGroup === group) {
+                    if (getRuntimePersistenceKeyPolicy(key)?.storageGroup === group) {
                         this._pendingCrossTabFeatureFlagChanges.delete(key)
                     }
                 })
@@ -1608,7 +1626,7 @@ export class PostHogPersistence {
             const groupWriteResult = this._writeEntry(localStore, this._groupEntryName(group), groupProps, group)
             if (groupWriteResult !== 'failed') {
                 CROSS_TAB_FEATURE_FLAG_KEYS.forEach((key) => {
-                    const policy = getPersistenceKeyPolicy(key)
+                    const policy = getRuntimePersistenceKeyPolicy(key)
                     if (policy?.storageGroup === group && (groupWriteResult === 'written' || !policy.volatile)) {
                         this._pendingCrossTabFeatureFlagChanges.delete(key)
                     }
@@ -1621,7 +1639,7 @@ export class PostHogPersistence {
         const main: Properties = {}
         const groups: Record<PersistenceStorageGroup, Properties> = { flags: {}, surveys: {} }
         each(this.props, (value, key) => {
-            const group = getPersistenceKeyPolicy(key)?.storageGroup
+            const group = getRuntimePersistenceKeyPolicy(key)?.storageGroup
             if (group) {
                 groups[group][key] = value
             } else {
@@ -1651,7 +1669,7 @@ export class PostHogPersistence {
         // volatile key still changes the fingerprint so the entry writes through.
         const stable: Properties = {}
         each(props, (value, key) => {
-            stable[key] = getPersistenceKeyPolicy(key)?.volatile ? VOLATILE_FINGERPRINT_PLACEHOLDER : value
+            stable[key] = getRuntimePersistenceKeyPolicy(key)?.volatile ? VOLATILE_FINGERPRINT_PLACEHOLDER : value
         })
         return JSON.stringify(stable)
     }
@@ -1901,6 +1919,14 @@ export class PostHogPersistence {
             return
         }
 
+        this.syncCookieProperties()
+        if (
+            Object.prototype.hasOwnProperty.call(this.props, INITIAL_PERSON_INFO) &&
+            this.props[INITIAL_PERSON_INFO] !== 'None'
+        ) {
+            return
+        }
+
         const personInfo = getPersonInfo(
             this._config.mask_personal_data_properties,
             this._config.custom_personal_data_properties,
@@ -2138,7 +2164,7 @@ export class PostHogPersistence {
         // remote load and would otherwise force a rewrite of the large entry per
         // load. Deletions still dirty (see _deleteProp): presence is part of the
         // fingerprint, the moving value is not.
-        if (!getPersistenceKeyPolicy(prop)?.volatile) {
+        if (!getRuntimePersistenceKeyPolicy(prop)?.volatile) {
             this._markGroupDirty(prop)
         }
     }
@@ -2160,7 +2186,7 @@ export class PostHogPersistence {
     // Mark the prop's storage group dirty so its entry is re-serialized on the
     // next write. Props with no group live in the main blob, which always writes.
     private _markGroupDirty(prop: string): void {
-        const group = getPersistenceKeyPolicy(prop)?.storageGroup
+        const group = getRuntimePersistenceKeyPolicy(prop)?.storageGroup
         if (group) {
             this._slotWriteState(group).dirty = true
         }

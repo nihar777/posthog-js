@@ -2,11 +2,31 @@ package com.posthogreactnativeplugin
 
 import com.posthog.PostHogBeforeSend
 import com.posthog.PostHogEvent
+import com.posthog.android.PostHogAndroidConfig
+import okhttp3.Interceptor
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** App-facing native API of the PostHog React Native plugin. */
 object PosthogReactNativePlugin {
   private val appBeforeSend = CopyOnWriteArrayList<PostHogBeforeSend>()
+
+  /** The config the plugin set the shared instance up with, or null when app code set it up. */
+  @Volatile
+  internal var ownConfig: PostHogAndroidConfig? = null
+
+  /**
+   * Whether JS identity, consent, the session id and the app language are written to the shared
+   * instance. `false` once a JS reload brings another project, so its state never reaches the old one.
+   */
+  @Volatile
+  internal var bridgesIdentity: Boolean = true
+
+  /**
+   * Whether an opt-in is stored for early setup on the next launch. `false` when JS keeps consent
+   * in memory and starts opted out, so a session-only opt-in doesn't outlive the session.
+   */
+  @Volatile
+  internal var mirrorsOptIn: Boolean = true
 
   /**
    * Adds a native `beforeSend` hook that runs on every event the PostHog Android SDK sends,
@@ -34,6 +54,19 @@ object PosthogReactNativePlugin {
   fun addBeforeSend(beforeSend: PostHogBeforeSend) {
     appBeforeSend.add(beforeSend)
   }
+
+  // Built on first use: it may be installed or requested before PostHog is set up.
+  internal val networkForwarder by lazy { PostHogNetworkForwardingInterceptor() }
+
+  /**
+   * Returns the shared OkHttp interceptor that records network requests for session replay.
+   *
+   * The plugin installs it on React Native's `NetworkingModule` client. Add it yourself for
+   * `expo/fetch`, image loaders, custom OkHttp clients, or a `NetworkingModule.setCustomClientBuilder`
+   * set after the plugin. Every call returns the same instance, so add it once per client.
+   */
+  @JvmStatic
+  fun networkInterceptor(): Interceptor = networkForwarder
 
   internal fun runAppBeforeSend(event: PostHogEvent): PostHogEvent? {
     var current = event

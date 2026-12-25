@@ -1,12 +1,8 @@
 import type { IPostHog } from 'posthog-node'
 import { PostHogContextSpanProcessor, enrichCurrentSpan } from 'posthog-node/otel'
 import type { CreatePostHogConfig } from './server/createPostHog.js'
-import {
-    createOptedOutPostHogProxy,
-    getConfiguredPostHogClient,
-    guardSingletonMutators,
-    resolvePostHogRequest,
-} from './server/getPostHog.js'
+import { createOptedOutPostHogProxy, guardSingletonMutators } from './server/getPostHog.js'
+import { getConfiguredPostHogClient, resolvePostHogRequest } from './server/requestScope.js'
 import { getProjectTokenOption } from './shared/config.js'
 
 export interface PostHogSpanContext {
@@ -26,9 +22,11 @@ export function createPostHogSpanContext(config: CreatePostHogConfig = {}): Post
 
     return {
         createContextSpanProcessor() {
-            pendingProcessor ??= getConfiguredPostHogClient(getProjectTokenOption(config), config.options).then(
-                ({ client }) => new PostHogContextSpanProcessor(client)
-            )
+            pendingProcessor ??= getConfiguredPostHogClient(
+                getProjectTokenOption(config),
+                config.options,
+                'createPostHogSpanContext'
+            ).then(({ client }) => new PostHogContextSpanProcessor(client))
             return pendingProcessor
         },
         async withPostHogContext(work) {
@@ -36,7 +34,8 @@ export function createPostHogSpanContext(config: CreatePostHogConfig = {}): Post
                 getProjectTokenOption(config),
                 config.options,
                 config.getDistinctId,
-                config.consent
+                config.consent,
+                'createPostHogSpanContext'
             )
             return client.withContext(
                 contextData ?? {},

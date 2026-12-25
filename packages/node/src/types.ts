@@ -425,6 +425,16 @@ export type PostHogOptions = Omit<
    */
   captureAiMaxQueueSize?: number
   /**
+   * The largest `captureAi` event to send whole, in bytes of its serialized `properties`. A larger event
+   * is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state`
+   * and `$ai_tools`, with `$ai_content_removal_reason: 'event_too_large'` and `$ai_event_bytes_before_removal`
+   * set. PostHog tells the SDK your project's cap, and the SDK uses the lower of the two. A value above
+   * 48000000 uses 48000000, and a value below 1 uses the default.
+   *
+   * @default your project's cap, 12000000 until PostHog names it
+   */
+  captureAiMaxEventBytes?: number
+  /**
    * Timeout in milliseconds for each `captureAi` request. Analytics capture requests use `requestTimeout`.
    *
    * @default 30000
@@ -584,9 +594,12 @@ export type PostHogOptions = Omit<
   enableExceptionAutocapture?: boolean
   /**
    * The interval in milliseconds between polls for refreshing feature flag definitions. Defaults to 30 seconds.
-   * The minimum is 100 ms, and a lower value is raised to it.
-   * Set to null to disable automatic polling. Definitions are still loaded on initialization;
+   * The minimum is 5000 ms (5 seconds); a lower value, including a negative one, is raised to it with a warning.
+   * The maximum is 2147483647 ms (about 24.8 days), the longest delay setTimeout supports; a higher value is lowered to it with a warning.
+   * Set to 0 or null to disable automatic polling. Definitions are still loaded on initialization;
    * call reloadFeatureFlags() to refresh them manually. Until refreshed, local evaluation uses the last loaded definitions.
+   * When polling is disabled, the client logs a warning at startup. If the initial load fails, flag reads retry it
+   * no more than once every 5 seconds, doubling up to 60 seconds, until a load succeeds.
    */
   featureFlagsPollingInterval?: number | null
   /**
@@ -655,6 +668,28 @@ export type PostHogOptions = Omit<
    * @deprecated Use `beforeSend` instead. This property will be removed in the next major version.
    */
   before_send?: BeforeSendFn | BeforeSendFn[]
+  /**
+   * Keeps this fraction (0 to 1) of AI traces and drops the rest, deciding per `$ai_trace_id`
+   * so every event in a trace is kept or dropped together.
+   *
+   * Applies to events whose name starts with `$ai_` and that carry a non-blank string
+   * `$ai_trace_id`, including one from `withContext()` or `register()`, on every capture method and
+   * the `@posthog/ai` integrations. Other events (including `$exception` events from `@posthog/ai`)
+   * and AI events without a string trace id are always sent. The `@posthog/ai` OpenTelemetry span
+   * processor and exporter are not sampled.
+   *
+   * Sampling runs before feature flag evaluation and `beforeSend`, so a dropped event makes no
+   * `/flags` request and the hook never sees it. `captureAi()` still returns the event's uuid, and
+   * `prepareEventMessage()` rejects with `null`. Kept events get `$ai_trace_sample_rate` set to this
+   * rate; a rate of 1 turns sampling off and adds no property. PostHog does not yet scale counts or
+   * costs by it.
+   *
+   * When unset, `POSTHOG_AI_TRACE_SAMPLE_RATE` is read. A value that is not a number from 0 to 1
+   * logs one warning and turns sampling off.
+   *
+   * @default undefined (no sampling)
+   */
+  aiTraceSampleRate?: number
   /**
    * Evaluation contexts for feature flags.
    * When set, only feature flags that have at least one matching evaluation tag
@@ -774,6 +809,8 @@ export type PostHogOptions = Omit<
    * Capture full AI content: PostHog AI wrapper events route through the
    * dedicated AI capture endpoint, skip string truncation, and pass media
    * (base64 / data URIs) through unredacted. Privacy mode always wins.
+   * When this client is passed as `client` to `@posthog/ai`'s `PostHogSpanProcessor` for the same
+   * project, it also keeps base64 media in the OpenTelemetry spans that processor exports.
    * Defaults to false.
    */
   enableFullAiCapture?: boolean

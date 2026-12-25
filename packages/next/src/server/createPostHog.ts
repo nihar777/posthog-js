@@ -1,11 +1,17 @@
 import type { PostHogOptions, IPostHog } from 'posthog-node'
-import { getRequestScopedPostHog } from './getPostHog.js'
+import { getRequestScopedPostHog } from './requestScope.js'
 import type { PostHogDistinctIdResolver } from '../shared/identity.js'
 import { getProjectTokenOption, type ProjectTokenOptions } from '../shared/config.js'
 import type { ConsentConfig } from '../shared/cookie.js'
 
 export interface CreatePostHogConfig extends ProjectTokenOptions {
-    /** Optional `posthog-node` configuration (e.g., `{ host: '...' }`). */
+    /**
+     * Optional `posthog-node` configuration (e.g., `{ host: '...' }`).
+     *
+     * @deprecated Configure shared `posthog-node` options once via `registerPostHog({ serverOptions })`
+     * in `instrumentation.ts` (supported out of the box in Next.js 15+, and in Next.js 13.2–14 with
+     * `experimental: { instrumentationHook: true }`) and omit `options` here.
+     */
     options?: Partial<PostHogOptions>
     /**
      * Consent configuration matching your client-side `PostHogProvider` / `postHogMiddleware`

@@ -15,15 +15,26 @@ vi.mock('next/headers.js', () => ({
     cookies: vi.fn(),
 }))
 
+const nextCache = vi.hoisted(() => ({ io: undefined as undefined | (() => Promise<void>) }))
+vi.mock('next/cache.js', () => ({
+    get io() {
+        return nextCache.io
+    },
+}))
+
 const { mockGetAllFlagsAndPayloads } = vi.hoisted(() => ({
     mockGetAllFlagsAndPayloads: vi.fn(),
 }))
 
-vi.mock('../src/server/clientCache.node', () => ({
-    getOrCreateNodeClient: vi.fn().mockImplementation(() => ({
-        getAllFlagsAndPayloads: (...args: any[]) => mockGetAllFlagsAndPayloads(...args),
-    })),
-}))
+vi.mock('../src/server/clientCache.node', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../src/server/clientCache.node')>()
+    return {
+        ...actual,
+        getOrCreateNodeClient: vi.fn().mockImplementation(() => ({
+            getAllFlagsAndPayloads: (...args: any[]) => mockGetAllFlagsAndPayloads(...args),
+        })),
+    }
+})
 
 // in test, just call the function directly (no caching)
 ;(React as any).cache = (fn: (...args: unknown[]) => unknown) => fn
@@ -359,6 +370,47 @@ describe('PostHogProvider', () => {
                     }),
                 })
             )
+        })
+
+        describe('Next.js io()', () => {
+            afterEach(() => {
+                nextCache.io = undefined
+            })
+
+            it('evaluates flags only after io() resolves', async () => {
+                let releaseIO!: () => void
+                nextCache.io = vi.fn(() => new Promise<void>((resolve) => (releaseIO = resolve)))
+
+                const pending = PostHogProvider({
+                    projectToken: 'phc_test123',
+                    bootstrapFlags: true,
+                    children: <div>Child</div>,
+                })
+                await vi.waitFor(() => expect(nextCache.io).toHaveBeenCalledTimes(1))
+                expect(mockGetAllFlagsAndPayloads).not.toHaveBeenCalled()
+
+                releaseIO()
+                render(await pending)
+                expect(mockGetAllFlagsAndPayloads).toHaveBeenCalledWith('user_abc', {})
+            })
+
+            it('propagates errors from io() so Next.js can handle prerender control flow', async () => {
+                const abortError = new Error('prerender aborted')
+                nextCache.io = vi.fn().mockRejectedValue(abortError)
+                const warnSpy = vi.spyOn(console, 'warn').mockImplementation()
+
+                await expect(
+                    PostHogProvider({
+                        projectToken: 'phc_test123',
+                        bootstrapFlags: true,
+                        children: <div>Child</div>,
+                    })
+                ).rejects.toBe(abortError)
+
+                expect(mockGetAllFlagsAndPayloads).not.toHaveBeenCalled()
+                expect(warnSpy).not.toHaveBeenCalled()
+                warnSpy.mockRestore()
+            })
         })
 
         it('uses evaluated flags as the source of truth while preserving configured identity and session data', async () => {

@@ -1,5 +1,32 @@
 # @posthog/browser
 
+## 0.8.5
+
+### Patch Changes
+
+- [#6271](https://github.com/PostHog/posthog-js/pull/6271) [`c847a30`](https://github.com/PostHog/posthog-js/commit/c847a30bc4a28e362ce7dfc419245c3debd86be1) Thanks [@turnipdabeets](https://github.com/turnipdabeets)! - Stop copy and cut autocapture (`capture_copied_text`) from sending the selected text when the selection includes a `ph-no-capture` or `ph-sensitive` element.
+  (2026-12-18)
+- Updated dependencies [[`c847a30`](https://github.com/PostHog/posthog-js/commit/c847a30bc4a28e362ce7dfc419245c3debd86be1)]:
+  - @posthog/browser-common@0.16.15
+
+## 0.8.4
+
+### Patch Changes
+
+- [#6237](https://github.com/PostHog/posthog-js/pull/6237) [`73cbf77`](https://github.com/PostHog/posthog-js/commit/73cbf77e857320495ea959402e27fdffa29aa722) Thanks [@marandaneto](https://github.com/marandaneto)! - docs: explain that setPersonProperties before identify creates a billed person profile under identified_only
+  (2026-12-17)
+- Updated dependencies [[`73cbf77`](https://github.com/PostHog/posthog-js/commit/73cbf77e857320495ea959402e27fdffa29aa722)]:
+  - @posthog/types@1.430.1
+
+## 0.8.3
+
+### Patch Changes
+
+- [#6172](https://github.com/PostHog/posthog-js/pull/6172) [`5e622a6`](https://github.com/PostHog/posthog-js/commit/5e622a600640807faf4232176c060e118e475eb0) Thanks [@ioannisj](https://github.com/ioannisj)! - Stop sending `$feature_flag_called` and `$experiment_exposure` when surveys and product tours check their linked, targeting and feature flags, and when session replay evaluates its linked flag or a trigger group flag. These internal reads no longer count users as exposed to an experiment on those flags. This reverts the replay flag read added in 1.458.0.
+  (2026-12-14)
+- Updated dependencies [[`5e622a6`](https://github.com/PostHog/posthog-js/commit/5e622a600640807faf4232176c060e118e475eb0)]:
+  - @posthog/browser-common@0.16.5
+
 ## 0.8.2
 
 ### Patch Changes

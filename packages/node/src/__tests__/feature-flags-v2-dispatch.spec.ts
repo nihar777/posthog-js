@@ -797,12 +797,11 @@ const FEED_CONTEXT = FEED.context
 
 function feedClient(remote?: Json): ReturnType<typeof createClient> {
   // The client never knows that a property map is complete, and takes exact matching and the
-  // timezone from the feed, so the fixture's context must be one it uses. A feed of a contract
-  // release before the feed's `timezone` is served with the context's.
+  // timezone from the feed, so the fixture's context must be one it uses.
   expect(FEED_CONTEXT.properties_complete).toBe(false)
   expect(FEED_CONTEXT.explicit_exact_matching).toBe(FEED.feed.property_matching_version === 2)
-  expect(FEED.feed.timezone ?? FEED_CONTEXT.timezone).toBe(FEED_CONTEXT.timezone)
-  return setUp({ definitions: { timezone: FEED_CONTEXT.timezone, ...FEED.feed }, remote })
+  expect(FEED.feed.timezone).toBe(FEED_CONTEXT.timezone)
+  return setUp({ definitions: FEED.feed, remote })
 }
 
 /** A local record in the shape of a corpus `expected` member. */
@@ -1480,11 +1479,11 @@ const readLocally = (client: PostHog, key: string): Promise<unknown> =>
 
 describe('the definitions request', () => {
   it('asks for the version 2 feed on the first load, on every poll and on a reload', async () => {
-    const { client, requests } = conditionalClient(definitionsBody([BOOLEAN]), { featureFlagsPollingInterval: 1000 })
+    const { client, requests } = conditionalClient(definitionsBody([BOOLEAN]), { featureFlagsPollingInterval: 5000 })
 
     // Waits for the load the constructor started.
     await client.reloadFeatureFlags()
-    await vi.advanceTimersByTimeAsync(1000)
+    await vi.advanceTimersByTimeAsync(5000)
     expect(requests).toHaveLength(2)
     // The 304 kept the config version 2 definition of the first load.
     expect(await readLocally(client, 'reading-mode')).toBe(true)
@@ -1582,6 +1581,23 @@ describe('the definitions request', () => {
     await client.reloadFeatureFlags()
     const snakeCase = Object.fromEntries(Object.entries(cache.stored!).filter(([key]) => !/[A-Z]/.test(key)))
     cache.stored = reversed(snakeCase) as Json
+    cache.fetching = false
+    await client.reloadFeatureFlags()
+    cache.fetching = true
+    await client.reloadFeatureFlags()
+
+    expect(requests.map((request) => request.ifNoneMatch)).toEqual([undefined, FEED_ETAG])
+  })
+
+  it('keeps the ETag when the cache holds the definitions it fetched without cohorts', async () => {
+    const cache = new MemoryCache()
+    const { client, requests } = conditionalClient(definitionsBody([v1Definition('legacy-shelf'), BOOLEAN]), {
+      flagDefinitionCacheProvider: cache as any,
+    })
+
+    await client.reloadFeatureFlags()
+    const { cohorts: _cohorts, ...withoutCohorts } = cache.stored!
+    cache.stored = withoutCohorts
     cache.fetching = false
     await client.reloadFeatureFlags()
     cache.fetching = true
@@ -1822,10 +1838,13 @@ describe('the corpora through the client', () => {
 
     // Results through the client; results it cannot reproduce; errors and parse errors.
     expect([reached.length, succeeding.length - reached.length, REPLAYED.length - succeeding.length]).toEqual([
-      214, 8, 48,
+      218, 8, 51,
     ])
-    // The cases in another timezone than UTC run with the timezone the feed names.
-    expect(reached.filter((testCase) => testCase.context.timezone !== 'UTC').length).toBe(8)
+    // The cases in another timezone than UTC run with the timezone the feed names, and the cases
+    // with a null timezone with a feed that names none.
+    const timezones = reached.map((testCase) => testCase.context.timezone)
+    expect(timezones.filter((timezone) => timezone !== null && timezone !== 'UTC').length).toBe(8)
+    expect(timezones.filter((timezone) => timezone === null).length).toBe(4)
     const throughClient = new Set(THROUGH_CLIENT())
     expect(REPLAYED.filter((testCase) => !throughClient.has(testCase)).map((testCase) => testCase.id)).toEqual([
       'v2_boolean.threshold.p0_above',

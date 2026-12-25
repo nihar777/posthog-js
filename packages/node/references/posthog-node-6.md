@@ -3375,7 +3375,7 @@ JSON string suitable for the PostHog cookie value
 
 Register Express middleware that binds per-request PostHog context before your routes run.
 
-Reads `x-posthog-session-id` and `x-posthog-distinct-id` headers (or the `posthog-js` cookie when `readPostHogCookie` is enabled) and attaches `$current_url`, `$request_method`, `$request_path`, `$user_agent`, and `$ip` (first `x-forwarded-for` entry or `req.socket.remoteAddress`) to events in that request.
+Reads `x-posthog-session-id` and `x-posthog-distinct-id` headers (or the `posthog-js` cookie when `readPostHogCookie` is enabled) and attaches `$current_url` (without the query string), `$request_method`, `$request_path`, `$user_agent`, and `$ip` (first `x-forwarded-for` entry or `req.socket.remoteAddress`) to events in that request.
 
 Tracing headers are untrusted client data, never authentication, so pass an authenticated `distinctId` explicitly for authorization or sensitive decisions. Client IP geolocation from `$ip` also requires `disableGeoip: false`.
 
@@ -3412,7 +3412,7 @@ setupExpressErrorHandler(client, app)
 
 NestJS interceptor from `posthog-node/nestjs` that isolates per-request PostHog context with `AsyncLocalStorage` and optionally captures controller exceptions.
 
-Resolves `distinctId` in order: `getDistinctId(request)`, then `x-posthog-distinct-id` (or cookie when `readPostHogCookie` is enabled), then any outer `withContext()`. Attaches `$current_url`, `$request_method`, `$request_path`, `$user_agent`, and `$ip`.
+Resolves `distinctId` in order: `getDistinctId(request)`, then `x-posthog-distinct-id` (or cookie when `readPostHogCookie` is enabled), then any outer `withContext()`. Attaches `$current_url` (without the query string), `$request_method`, `$request_path`, `$user_agent`, and `$ip`.
 
 Tracing headers are untrusted client data, never authentication. Set `captureExceptions: true` (or `{ minStatusToCapture }`, default `500`) to capture errors with `$response_status_code`.
 
@@ -3487,6 +3487,7 @@ Sync with plugin-server/src/types.ts
 | <a id="event"></a> `event?` | `string` | - |
 | <a id="href"></a> `href?` | `string` | - |
 | <a id="href_matching"></a> `href_matching?` | `ActionStepStringMatching` | **Default** `ActionStepStringMatching.Exact` |
+| <a id="properties"></a> `properties?` | `object`[] | Property filters for action step matching. |
 | <a id="selector"></a> `selector?` | `string` | - |
 | <a id="text"></a> `text?` | `string` | - |
 | <a id="text_matching"></a> `text_matching?` | `ActionStepStringMatching` | **Default** `StringMatching.Exact` |
@@ -4131,8 +4132,14 @@ Without a secretKey or personalApiKey, instances are cache-only readers: each re
 reads cached definitions without calling shouldFetchFlagDefinitions or publishing data.
 Instances with a credential coordinate fetching and publish fresh definitions.
 
-All methods may throw errors - the poller will catch and log them gracefully,
-ensuring cache provider errors never break flag evaluation.
+All methods may throw errors - the poller will catch them, log them with `console.warn` and
+emit them as `'error'` events, ensuring cache provider errors never break flag evaluation.
+Async results of getFlagDefinitions, shouldFetchFlagDefinitions and onFlagDefinitionsReceived
+must settle within 10 seconds. The poller treats a later result as a thrown error and does not
+cancel the call.
+
+The provider is called one call at a time. Until a call settles, including one the poller
+stopped waiting for, later calls are not made and count as failed calls.
 
 #### Example
 
@@ -4178,16 +4185,17 @@ class RedisFlagCache implements FlagDefinitionCacheProvider<FlagDefinitionCacheI
 
 Retrieve cached flag definitions.
 
-Called when the poller is refreshing in-memory flag definitions. If this returns undefined
-(or throws an error), the poller will fetch fresh data from the PostHog API if no flag
-definitions are in memory and a secretKey or personalApiKey is configured. Otherwise,
-existing in-memory definitions are retained until the next refresh.
+Called when the poller is refreshing in-memory flag definitions. If this returns undefined, null or
+malformed data, throws an error, or returns an async result that does not settle within 10 seconds, the
+poller will fetch fresh data from the PostHog API if no flag definitions are in memory and a
+secretKey or personalApiKey is configured. Otherwise, existing in-memory definitions are
+retained until the next refresh.
 
 ###### Returns
 
 `CacheData` \| `Promise`\<`CacheData` \| `undefined`\> \| `undefined`
 
-cached definitions if available, undefined if cache is empty
+cached definitions if available, undefined (or null) if cache is empty
 
 ###### Throws
 
@@ -4202,8 +4210,9 @@ Called after successfully receiving new flag definitions from PostHog.
 Store the definitions in your cache backend here. This is called only
 after a successful API response with valid flag data.
 
-If this method throws, the error is logged but flag definitions are still
-stored in memory, ensuring local evaluation can still be performed.
+If this method throws, or an async result does not settle within 10 seconds, the error is
+logged but flag definitions are still stored in memory, ensuring local evaluation can still
+be performed.
 
 ###### Parameters
 
@@ -4234,6 +4243,9 @@ When multiple workers share a cache, typically only one should fetch while
 others use cached data. Implementations can use Redis locks, database locks,
 or other coordination mechanisms.
 
+If this throws, or an async result does not settle within 10 seconds, the error is logged
+and this instance fetches from PostHog.
+
 ###### Returns
 
 `boolean` \| `Promise`\<`boolean`\>
@@ -4252,9 +4264,13 @@ Called when the PostHog client shuts down.
 
 Release any held locks, close connections, or clean up resources here.
 
-Both sync and async cleanup are supported. Async cleanup has a timeout
-(default 30s, configurable via client shutdown options) to prevent the
-process shutdown from hanging indefinitely.
+Both sync and async cleanup are supported. Shutdown stops a flag definitions request in flight,
+waits for the rest of a flag definition load in progress, then calls this; both share the
+client shutdown timeout (default 30s), to prevent the process shutdown from hanging indefinitely. If a provider call
+has still not settled by then, client shutdown doesn't wait for it: this is called once that
+call settles, so it never overlaps another call, and gets 10 seconds. If that call never
+settles, this is never called. It is called at most once, and no other method is called
+after it.
 
 ###### Returns
 
@@ -5206,10 +5222,11 @@ recorded on the span and rethrown unchanged.
 
 #### Type Declaration
 
-| Name | Type |
-| ------ | ------ |
-| `link?` | `string` \| `null` |
-| `type` | *typeof* `SurveyQuestionType.Link` |
+| Name | Type | Description |
+| ------ | ------ | ------ |
+| `hideButton?` | `boolean` | Hides the button, so the survey shows only its text and a close button. Honored only when this is the survey's one question and the survey shows a close button: a web popup or the React Native survey modal. Inline web surveys, and SDKs without support for it, keep the button. |
+| `link?` | `string` \| `null` | - |
+| `type` | *typeof* `SurveyQuestionType.Link` | - |
 
 ### `LogAttributes`
 
@@ -5567,7 +5584,7 @@ Supports multiple formats:
 | <a id="host-4"></a> `host?` | `string` | PostHog API host, usually 'https://us.i.posthog.com' or 'https://eu.i.posthog.com' **Default** `'https://us.i.posthog.com'` |
 | <a id="maxbatchsize"></a> `maxBatchSize?` | `number` | The maximum number of queued messages to be flushed as part of a single batch (must be higher than `flushAt`) **Default** `100` |
 | <a id="maxqueuesize"></a> `maxQueueSize?` | `number` | The maximum number of cached messages either in memory or on the local storage (must be higher than `flushAt`) When the queue is full, the SDK drops the oldest event first. **Default** `1000` |
-| <a id="personprofiles"></a> `personProfiles?` | `"always"` \| `"identified_only"` \| `"never"` | Determines when to create Person Profiles for users. - 'always': Always create a person profile for every user (anonymous and identified). - 'identified_only': Only create a person profile when the user is identified via identify(), alias(), or group(). Events captured before identification will NOT have person profiles and will be anonymous events. - 'never': Never create person profiles. identify(), alias(), and group() will be no-ops. **Default** `'identified_only'` **Examples** `// Only create profiles when users are identified (recommended for most apps) const posthog = new PostHog('<api_key>', { personProfiles: 'identified_only', }) // Later when user logs in: posthog.identify('user-123', { email: 'user@example.com' })` `// Always create profiles (for apps where you want to track all users) const posthog = new PostHog('<api_key>', { personProfiles: 'always', })` `// Never create profiles (anonymous analytics only) const posthog = new PostHog('<api_key>', { personProfiles: 'never', })` |
+| <a id="personprofiles"></a> `personProfiles?` | `"always"` \| `"identified_only"` \| `"never"` | Determines when to create Person Profiles for users. - 'always': Always create a person profile for every user (anonymous and identified). - 'identified_only': Only create a person profile once identify(), alias(), group(), groupIdentify(), setPersonProperties(), unsetPersonProperties() or createPersonProfile() is called. Events captured before that are anonymous events without person profiles. Any of these calls also enables person processing for an anonymous user. This is stored and stays on until reset(), so the call and every later event from that user are processed and billed as identified events, even if they never sign in. This is intentional, so person properties are never lost. To keep anonymous users personless, pass person properties to identify() instead of calling setPersonProperties() before it. To target feature flags without creating a profile, use setPersonPropertiesForFlags(). - 'never': Never create person profiles. The methods listed for 'identified_only' will be no-ops. `posthog-node` inherits this option but does not implement it (no-op). Control person processing per event there with `options: { process_person_profile: false }` on the call, in `withContext()`, or via `registerOptions()`. **Default** `'identified_only'` **Examples** `// Only create profiles when users are identified (recommended for most apps) const posthog = new PostHog('<api_key>', { personProfiles: 'identified_only', }) // Later when user logs in: posthog.identify('user-123', { email: 'user@example.com' })` `// Always create profiles (for apps where you want to track all users) const posthog = new PostHog('<api_key>', { personProfiles: 'always', })` `// Never create profiles (anonymous analytics only) const posthog = new PostHog('<api_key>', { personProfiles: 'never', })` |
 | <a id="preloadfeatureflags-2"></a> `preloadFeatureFlags?` | `boolean` | Whether to load feature flags when initialized or not **Default** `true` |
 | <a id="remoteconfigrequesttimeoutms"></a> `remoteConfigRequestTimeoutMs?` | `number` | Timeout in milliseconds for remote config calls **Default** `3000` |
 | <a id="requesttimeout"></a> `requestTimeout?` | `number` | Timeout in milliseconds for any calls **Default** `10000` |
@@ -5719,10 +5736,12 @@ differently for cellular cost vs tab-suspension behavior).
 | ------ | ------ | ------ |
 | `__preview_capture_bot_pageviews?` | `boolean` | **Deprecated** Use `__previewCaptureBotPageviews` instead. This property will be removed in the next major version. |
 | `__previewCaptureBotPageviews?` | `boolean` | PREVIEW - MAY CHANGE WITHOUT WARNING - DO NOT USE IN PRODUCTION Enables collection of bot traffic as $bot_pageview events instead of dropping them. When enabled, events with a $raw_user_agent property that matches the bot detection list will have their $pageview event renamed to $bot_pageview. To use this feature, pass the user agent in event properties: `client.capture({ distinctId: 'user_123', event: '$pageview', properties: { $raw_user_agent: req.headers['user-agent'] } })` |
+| `aiTraceSampleRate?` | `number` | Keeps this fraction (0 to 1) of AI traces and drops the rest, deciding per `$ai_trace_id` so every event in a trace is kept or dropped together. Applies to events whose name starts with `$ai_` and that carry a non-blank string `$ai_trace_id`, including one from `withContext()` or `register()`, on every capture method and the `@posthog/ai` integrations. Other events (including `$exception` events from `@posthog/ai`) and AI events without a string trace id are always sent. The `@posthog/ai` OpenTelemetry span processor and exporter are not sampled. Sampling runs before feature flag evaluation and `beforeSend`, so a dropped event makes no `/flags` request and the hook never sees it. `captureAi()` still returns the event's uuid, and `prepareEventMessage()` rejects with `null`. Kept events get `$ai_trace_sample_rate` set to this rate; a rate of 1 turns sampling off and adds no property. PostHog does not yet scale counts or costs by it. When unset, `POSTHOG_AI_TRACE_SAMPLE_RATE` is read. A value that is not a number from 0 to 1 logs one warning and turns sampling off. **Default** `undefined (no sampling)` |
 | `appHost?` | `string` | Your PostHog app host, such as `https://posthog.example.com`. `emails.send` sends there. Needed only when `host` is not PostHog Cloud, for example a reverse proxy, which must not receive the secret key. On PostHog Cloud, the client derives `https://us.posthog.com` or `https://eu.posthog.com` from `host`. When `host` is not PostHog Cloud and `appHost` is not set, every `posthog.emails` call fails with `missing_app_host` and sends nothing. A self-hosted PostHog needs a version from 2026-11-18 or later, and an older one answers email calls with a 404. With `enableLocalEvaluation` on, the client polls flag definitions from `host` with `secretKey`, and `getRemoteConfigPayload()` always sends `secretKey` to `host`. When `host` is a proxy that must not see the key, set `enableLocalEvaluation: false` and don't call `getRemoteConfigPayload()` on this client. |
 | `before_send?` | `BeforeSendFn` \| `BeforeSendFn`[] | **Deprecated** Use `beforeSend` instead. This property will be removed in the next major version. |
 | `beforeSend?` | `BeforeSendFn` \| `BeforeSendFn`[] | Allows modification or dropping of events before they're sent to PostHog. If an array is provided, the functions are run in order. If a function returns null, the event will be dropped. **Remarks** The hook gets a copy of the finished event: the event's own values, then the values filled from context, `register()` and `registerOptions()`, then the values the SDK adds (such as `$is_server`, `$geoip_disable`, feature flag properties and `options.process_person_profile`). It has the final say: it can change or remove any of them, and nothing is added after it. Set `$geoip_disable` in `properties` to change GeoIP; the `disableGeoip` and `groups` fields are already applied to the properties it sees. On `$identify`, `$create_alias`, `$merge_dangerously`, `$groupidentify`, `$set` and `$set_once` events it sees `options.process_person_profile` and no `$process_person_profile` property. Those events get their default from the event name the call used, so a hook that renames an event to one of them must set `options.process_person_profile` itself. |
 | `captureAiCompression?` | `"none"` \| `"gzip"` \| `"deflate"` \| `"zstd"` | How `captureAi` requests compress their body, with the same values as `captureCompression`. It does not read `captureCompression` or `disableCompression`. **Default** `'gzip'` |
+| `captureAiMaxEventBytes?` | `number` | The largest `captureAi` event to send whole, in bytes of its serialized `properties`. A larger event is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, with `$ai_content_removal_reason: 'event_too_large'` and `$ai_event_bytes_before_removal` set. PostHog tells the SDK your project's cap, and the SDK uses the lower of the two. A value above 48000000 uses 48000000, and a value below 1 uses the default. **Default** `your project's cap, 12000000 until PostHog names it` |
 | `captureAiMaxQueueSize?` | `number` | The maximum number of `captureAi` events held in memory waiting to be sent. When the queue is full, the oldest AI event is dropped and reported through the `'error'` event. **Default** `1000` |
 | `captureAiRequestTimeoutMs?` | `number` | Timeout in milliseconds for each `captureAi` request. Analytics capture requests use `requestTimeout`. **Default** `30000` |
 | `captureCompression?` | `"none"` \| `"gzip"` \| `"deflate"` \| `"zstd"` | How analytics capture requests compress their body. `'deflate'` is zlib-wrapped. `'zstd'` needs Node 22.15 or later and falls back to `'gzip'` elsewhere, including the edge build. When not set, `disableCompression: true` means `'none'`. **Default** `'gzip'` |
@@ -5737,12 +5756,12 @@ differently for cellular cost vs tab-suspension behavior).
 | `emailRequestMaxRetries?` | `number` | Number of retries for a `posthog.emails` call after a network error, a rate limit, or an unavailable service. Every retry of a send or a batch carries the same idempotency keys. Set to 0 when a job runner already retries the send. A call's own `maxRetries` overrides it. **Default** `2` |
 | `emailRequestTimeoutMs?` | `number` | Timeout in milliseconds for each `posthog.emails` request: a send, a status read, a preferences change, or one attachment upload. Raise it when large files upload slowly. Rendering a `react` element has the same limit. `shutdown()` doesn't wait past its own timeout for a request still in flight, so keep this below the shutdown timeout, 30 seconds by default. **Default** `15000` |
 | `enableExceptionAutocapture?` | `boolean` | Attach process `uncaughtException` and `unhandledRejection` listeners to capture unhandled errors automatically. **Default** `false` |
-| `enableFullAiCapture?` | `boolean` | Capture full AI content: PostHog AI wrapper events route through the dedicated AI capture endpoint, skip string truncation, and pass media (base64 / data URIs) through unredacted. Privacy mode always wins. Defaults to false. |
+| `enableFullAiCapture?` | `boolean` | Capture full AI content: PostHog AI wrapper events route through the dedicated AI capture endpoint, skip string truncation, and pass media (base64 / data URIs) through unredacted. Privacy mode always wins. When this client is passed as `client` to `@posthog/ai`'s `PostHogSpanProcessor` for the same project, it also keeps base64 media in the OpenTelemetry spans that processor exports. Defaults to false. |
 | `enableLocalEvaluation?` | `boolean` | Whether to poll feature flag definitions for local evaluation when `secretKey`, `personalApiKey`, or `flagDefinitionCacheProvider` is set. Set to `false` when `secretKey` is only for `getRemoteConfigPayload()` or `emails`. **Default** `true` |
 | `evaluationContexts?` | readonly `string`[] | Evaluation contexts for feature flags. When set, only feature flags that have at least one matching evaluation tag will be evaluated for this SDK instance. Feature flags with no evaluation tags will always be evaluated. Examples: ['production', 'backend', 'api'] **Default** `undefined` |
 | `evaluationEnvironments?` | readonly `string`[] | Evaluation environments for feature flags. **Deprecated** Use evaluationContexts instead. This property will be removed in a future version. |
 | `featureFlagsLogWarnings?` | `boolean` | Controls whether `FeatureFlagEvaluations` filter helpers (`onlyAccessed()` and `only()`) log warnings when their input is unexpected — for example, calling `onlyAccessed()` before accessing any flags, or passing unknown keys to `only()`. **Default** `true` |
-| `featureFlagsPollingInterval?` | `number` \| `null` | The interval in milliseconds between polls for refreshing feature flag definitions. Defaults to 30 seconds. The minimum is 100 ms, and a lower value is raised to it. Set to null to disable automatic polling. Definitions are still loaded on initialization; call reloadFeatureFlags() to refresh them manually. Until refreshed, local evaluation uses the last loaded definitions. |
+| `featureFlagsPollingInterval?` | `number` \| `null` | The interval in milliseconds between polls for refreshing feature flag definitions. Defaults to 30 seconds. The minimum is 5000 ms (5 seconds); a lower value, including a negative one, is raised to it with a warning. The maximum is 2147483647 ms (about 24.8 days), the longest delay setTimeout supports; a higher value is lowered to it with a warning. Set to 0 or null to disable automatic polling. Definitions are still loaded on initialization; call reloadFeatureFlags() to refresh them manually. Until refreshed, local evaluation uses the last loaded definitions. When polling is disabled, the client logs a warning at startup. If the initial load fails, flag reads retry it no more than once every 5 seconds, doubling up to 60 seconds, until a load succeeds. |
 | `fetch()?` | (`url`, `options`) => `Promise`\<`PostHogFetchResponse`\> | Custom HTTP transport replacing global `fetch`. Capture requests pass `redirect: 'manual'` and follow up to 5 same-origin `307` or `308` redirects, and a custom `fetch` that follows redirects itself still works. |
 | `fetchRetryCount?` | `number` | How many times HTTP requests are retried. Capture requests use `captureMaxRetries` when it is set. **Default** `3` |
 | `fetchRetryDelay?` | `number` | The delay between HTTP request retries in milliseconds. Capture requests do not use it: see `captureMaxRetries` for their retry waits. **Default** `3000` |
@@ -6578,4 +6597,4 @@ Additional capture options, sent to capture v1 unchanged.
 
 | Type Parameter |
 | ------ |
-| <a id="type-parameter-t-16"></a> `T` |
+| <a id="type-parameter-t-17"></a> `T` |

@@ -226,7 +226,7 @@ The optional `@posthog/react-native-plugin` package needs `posthog-ios`. Choose 
 
 | Path                       | Requirements                                                                                             | Setup                                                                                                                         |
 | -------------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| CocoaPods                  | React Native 0.75 or later and Xcode 26 or later                                                         | Run `pod install` in `ios`. The plugin podspec resolves `posthog-ios` 4.0 through Swift Package Manager. This is the default. |
+| CocoaPods                  | React Native 0.75 or later and Xcode 26.3 or later                                                       | Run `pod install` in `ios`. The plugin podspec resolves `posthog-ios` 4.0 through Swift Package Manager. This is the default. |
 | Full Swift Package Manager | `@posthog/react-native-plugin` 3.0 or later, Xcode 26 or later, and an iOS 15 or later deployment target | Run `npx react-native spm add --deintegrate --yes` in `ios`. Don't run `pod install`.                                         |
 
 The full path uses React Native's experimental integration without CocoaPods. Every native dependency in your app must support it. `--deintegrate` removes CocoaPods from the iOS project, so commit or back up the project first. PostHog verifies this path with an iOS-only React Native 0.87.1 app and React Native Community CLI 20.2.0. It is not verified with Expo.
@@ -236,6 +236,10 @@ Both paths need an iOS 15 or later deployment target.
 ### Minimum versions
 
 - `disableRemoteFeatureFlags` needs 4.49.0 or later.
+
+### App store privacy forms
+
+Releasing on the App Store or Google Play? See [what the stores ask for](https://posthog.com/docs/session-replay/store-privacy-details), including which data types to declare for PostHog.
 
 ### Upgrade from an older major
 
@@ -619,10 +623,11 @@ larger events than PostHog.capture.
 
 Takes the same arguments as `capture()` and goes through the same `before_send`. The event is
 queued separately from other events. The SDK doesn't redact or truncate prompts, outputs or media,
-but an event over `captureAiMaxEventBytes` (8 MiB plus 64 KiB by default) is sent without
+but an event over the limit (your project's cap, or a lower `captureAiMaxEventBytes`) is sent without
 `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and
-`$ai_tools`, and one still over it is dropped. PostHog drops an event sent here whose name
-doesn't start with `$ai_`. `capture()` never sends events here, even ones named `$ai_*`.
+`$ai_tools`, and one still over it is dropped. An event PostHog refuses as too large is sent once
+more without them. PostHog drops an event sent here whose name doesn't start with `$ai_`.
+`capture()` never sends events here, even ones named `$ai_*`.
 
 AI events use `flushAt`, `maxBatchSize` and `flushInterval` like other events, and
 `captureAiCompression`, `captureAiMaxQueueSize` and `captureAiRequestTimeoutMs` instead of the analytics
@@ -642,7 +647,7 @@ queued. Up to 50 MiB of AI events are kept; beyond that, the oldest are dropped.
 `string` \| `undefined`
 
 The event's UUID, or `undefined` if it wasn't queued: the SDK is disabled, opted out or
-shut down, the name is empty, `before_send` dropped it, or it's over `captureAiMaxEventBytes` even without its AI content. Before the SDK
+shut down, the name is empty, `before_send` dropped it, or it's over the limit even without its AI content. Before the SDK
 finishes initializing it returns the UUID, and those checks run once initialization completes.
 
 #### Example
@@ -1888,7 +1893,17 @@ Learn more about [identifying users](https://posthog.com/docs/product-analytics/
 #### Remarks
 
 Updates user properties that are stored with the person profile in PostHog.
-If `personProfiles` is set to `identified_only` and no profile exists, this will create one.
+
+If `personProfiles` is `identified_only` (the default) and the user is still anonymous, this creates a
+person profile and enables person processing for that user. This is stored and stays on until `reset()`,
+so this call and every later event from that user are processed and billed as identified events, even
+if they never call `identify`. This is intentional, so the properties are never lost.
+
+To keep anonymous users personless, wait until you know who the user is and pass the properties to
+`identify(distinctId, { $set, $set_once })`, or call this method after `identify`.
+To target feature flags without creating a profile, use `setPersonPropertiesForFlags`.
+
+If `personProfiles` is set to `never`, this call is ignored.
 
 #### Examples
 
@@ -1931,6 +1946,12 @@ Learn more about [identifying users](https://posthog.com/docs/product-analytics/
 #### Returns
 
 `void`
+
+#### Remarks
+
+Like setPersonProperties, under `personProfiles: 'identified_only'` this creates a person profile
+for an anonymous user and keeps person processing on for their later events until `reset()`.
+If `personProfiles` is set to `never`, this call is ignored.
 
 ## Set person properties for flags
 
@@ -2211,18 +2232,19 @@ Surveys that rely on these conditions don't appear.
 
 #### Parameters
 
-| Parameter | Type |
-| ------ | ------ |
-| `options` | \{ `appearance`: `SurveyAppearanceTheme`; `client?`: `PostHog`; `initialProgress?`: `SurveyProgress`; `onProgressChange?`: (`progress`, `completed`) => `boolean`; `onResponsesChange?`: (`responses`) => `void`; `onSubmit`: () => `void`; `styleOverrides?`: `StyleProp`\<`ViewStyle`\>; `survey`: `Survey`; `surveyLanguage?`: `string` \| `null`; \} |
-| `options.appearance` | `SurveyAppearanceTheme` |
-| `options.client?` | `PostHog` |
-| `options.initialProgress?` | `SurveyProgress` |
-| `options.onProgressChange?` | (`progress`, `completed`) => `boolean` |
-| `options.onResponsesChange?` | (`responses`) => `void` |
-| `options.onSubmit` | () => `void` |
-| `options.styleOverrides?` | `StyleProp`\<`ViewStyle`\> |
-| `options.survey` | `Survey` |
-| `options.surveyLanguage?` | `string` \| `null` |
+| Parameter | Type | Description |
+| ------ | ------ | ------ |
+| `options` | \{ `appearance`: `SurveyAppearanceTheme`; `client?`: `PostHog`; `hasCloseButton?`: `boolean`; `initialProgress?`: `SurveyProgress`; `onProgressChange?`: (`progress`, `completed`) => `boolean`; `onResponsesChange?`: (`responses`) => `void`; `onSubmit`: () => `void`; `styleOverrides?`: `StyleProp`\<`ViewStyle`\>; `survey`: `Survey`; `surveyLanguage?`: `string` \| `null`; \} | - |
+| `options.appearance` | `SurveyAppearanceTheme` | - |
+| `options.client?` | `PostHog` | - |
+| `options.hasCloseButton?` | `boolean` | Set when the surrounding UI renders a close button. A link question with `hideButton` hides its button only then, because closing is the respondent's only way out of it. |
+| `options.initialProgress?` | `SurveyProgress` | - |
+| `options.onProgressChange?` | (`progress`, `completed`) => `boolean` | - |
+| `options.onResponsesChange?` | (`responses`) => `void` | - |
+| `options.onSubmit` | () => `void` | - |
+| `options.styleOverrides?` | `StyleProp`\<`ViewStyle`\> | - |
+| `options.survey` | `Survey` | - |
+| `options.surveyLanguage?` | `string` \| `null` | - |
 
 #### Returns
 
@@ -2509,6 +2531,7 @@ Sync with plugin-server/src/types.ts
 | <a id="event"></a> `event?` | `string` | - |
 | <a id="href"></a> `href?` | `string` | - |
 | <a id="href_matching"></a> `href_matching?` | `ActionStepStringMatching` | **Default** `ActionStepStringMatching.Exact` |
+| <a id="properties"></a> `properties?` | `object`[] | Property filters for action step matching. |
 | <a id="selector"></a> `selector?` | `string` | - |
 | <a id="text"></a> `text?` | `string` | - |
 | <a id="text_matching"></a> `text_matching?` | `ActionStepStringMatching` | **Default** `StringMatching.Exact` |
@@ -2623,7 +2646,7 @@ This is the interface exposed to the `before_send` hook, matching the web SDK's 
 | <a id="set_once"></a> `$set_once?` | `PostHogEventProperties` | Properties to set on the person only once (does not override existing values) |
 | <a id="event-1"></a> `event` | `string` | The name of the event |
 | <a id="options"></a> `options?` | `object` | Settings that tell PostHog how to process the event, sent apart from its properties. |
-| <a id="properties"></a> `properties?` | `PostHogEventProperties` | Properties associated with the event (optional to allow compatibility with Node SDK's EventMessage) |
+| <a id="properties-1"></a> `properties?` | `PostHogEventProperties` | Properties associated with the event (optional to allow compatibility with Node SDK's EventMessage) |
 | <a id="timestamp"></a> `timestamp?` | `Date` | Timestamp for the event |
 | <a id="uuid"></a> `uuid?` | `string` | UUID for the event (optional to allow compatibility with Node SDK's EventMessage). Must be a valid UUID. |
 
@@ -2741,10 +2764,11 @@ Result of evaluating a feature flag, including both the flag value and its paylo
 
 #### Type Declaration
 
-| Name | Type |
-| ------ | ------ |
-| `link?` | `string` \| `null` |
-| `type` | *typeof* `SurveyQuestionType.Link` |
+| Name | Type | Description |
+| ------ | ------ | ------ |
+| `hideButton?` | `boolean` | Hides the button, so the survey shows only its text and a close button. Honored only when this is the survey's one question and the survey shows a close button: a web popup or the React Native survey modal. Inline web surveys, and SDKs without support for it, keep the button. |
+| `link?` | `string` \| `null` | - |
+| `type` | *typeof* `SurveyQuestionType.Link` | - |
 
 ### `LogAttributes`
 
@@ -3019,7 +3043,7 @@ Options for a call that sends an event, such as `capture()`, `identify()` or `al
 | <a id="host-2"></a> `host?` | `string` | PostHog API host, usually 'https://us.i.posthog.com' or 'https://eu.i.posthog.com' **Default** `'https://us.i.posthog.com'` |
 | <a id="maxbatchsize"></a> `maxBatchSize?` | `number` | The maximum number of queued messages to be flushed as part of a single batch (must be higher than `flushAt`) **Default** `100` |
 | <a id="maxqueuesize"></a> `maxQueueSize?` | `number` | The maximum number of cached messages either in memory or on the local storage (must be higher than `flushAt`) When the queue is full, the SDK drops the oldest event first. **Default** `1000` |
-| <a id="personprofiles"></a> `personProfiles?` | `"always"` \| `"identified_only"` \| `"never"` | Determines when to create Person Profiles for users. - 'always': Always create a person profile for every user (anonymous and identified). - 'identified_only': Only create a person profile when the user is identified via identify(), alias(), or group(). Events captured before identification will NOT have person profiles and will be anonymous events. - 'never': Never create person profiles. identify(), alias(), and group() will be no-ops. **Default** `'identified_only'` **Examples** `// Only create profiles when users are identified (recommended for most apps) const posthog = new PostHog('<api_key>', { personProfiles: 'identified_only', }) // Later when user logs in: posthog.identify('user-123', { email: 'user@example.com' })` `// Always create profiles (for apps where you want to track all users) const posthog = new PostHog('<api_key>', { personProfiles: 'always', })` `// Never create profiles (anonymous analytics only) const posthog = new PostHog('<api_key>', { personProfiles: 'never', })` |
+| <a id="personprofiles"></a> `personProfiles?` | `"always"` \| `"identified_only"` \| `"never"` | Determines when to create Person Profiles for users. - 'always': Always create a person profile for every user (anonymous and identified). - 'identified_only': Only create a person profile once identify(), alias(), group(), groupIdentify(), setPersonProperties(), unsetPersonProperties() or createPersonProfile() is called. Events captured before that are anonymous events without person profiles. Any of these calls also enables person processing for an anonymous user. This is stored and stays on until reset(), so the call and every later event from that user are processed and billed as identified events, even if they never sign in. This is intentional, so person properties are never lost. To keep anonymous users personless, pass person properties to identify() instead of calling setPersonProperties() before it. To target feature flags without creating a profile, use setPersonPropertiesForFlags(). - 'never': Never create person profiles. The methods listed for 'identified_only' will be no-ops. `posthog-node` inherits this option but does not implement it (no-op). Control person processing per event there with `options: { process_person_profile: false }` on the call, in `withContext()`, or via `registerOptions()`. **Default** `'identified_only'` **Examples** `// Only create profiles when users are identified (recommended for most apps) const posthog = new PostHog('<api_key>', { personProfiles: 'identified_only', }) // Later when user logs in: posthog.identify('user-123', { email: 'user@example.com' })` `// Always create profiles (for apps where you want to track all users) const posthog = new PostHog('<api_key>', { personProfiles: 'always', })` `// Never create profiles (anonymous analytics only) const posthog = new PostHog('<api_key>', { personProfiles: 'never', })` |
 | <a id="preloadfeatureflags-2"></a> `preloadFeatureFlags?` | `boolean` | Whether to load feature flags when initialized or not **Default** `true` |
 | <a id="remoteconfigrequesttimeoutms"></a> `remoteConfigRequestTimeoutMs?` | `number` | Timeout in milliseconds for remote config calls **Default** `3000` |
 | <a id="requesttimeout"></a> `requestTimeout?` | `number` | Timeout in milliseconds for any calls **Default** `10000` |
@@ -3195,7 +3219,7 @@ Props for the PostHogMaskView component.
 | `bootstrap.featureFlags?` | `Record`\<`string`, `FeatureFlagValue`\> | - | - | - |
 | `bootstrap.isIdentifiedId?` | `boolean` | - | - | - |
 | <a id="property-captureaicompression"></a> `captureAiCompression?` | `"gzip"` \| `"none"` | How PostHog.captureAi request bodies are compressed, separately from `disableCompression`. On iOS and Android, `'gzip'` needs `@posthog/react-native-plugin` 3.0 or newer, which gzips natively; without it, bodies are sent uncompressed. **Default** `'gzip'` | - | - |
-| <a id="property-captureaimaxeventbytes"></a> `captureAiMaxEventBytes?` | `number` | Maximum size, in bytes, of a serialized PostHog.captureAi event. A larger event is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, with `$ai_content_removal_reason: 'event_too_large'` and `$ai_event_bytes_before_removal` set, so its model, token and cost data still arrive. The SDK drops an event still over the limit, or with none of those properties, and `captureAi()` returns `undefined`. Use it to lower the limit: PostHog drops AI events whose properties are over 8 MiB, so a larger value, or a value of `0` or less, uses the default. **Default** `8454144 (8 MiB plus 64 KiB for the rest of the event)` | - | - |
+| <a id="property-captureaimaxeventbytes"></a> `captureAiMaxEventBytes?` | `number` | The largest PostHog.captureAi event to send whole, in bytes of its serialized `properties`, as PostHog measures it. A larger event is sent without `$ai_input`, `$ai_output`, `$ai_output_choices`, `$ai_input_state`, `$ai_output_state` and `$ai_tools`, with `$ai_content_removal_reason: 'event_too_large'` and `$ai_event_bytes_before_removal` set, so its model, token and cost data still arrive. The SDK drops an event still over the limit, or with none of those properties, and `captureAi()` returns `undefined`. PostHog tells the SDK your project's cap, which the SDK keeps across launches, and the SDK uses the lower of the two. A value above 48000000 uses 48000000, and a value below 1 uses the default. **Default** `your project's cap, 12000000 until PostHog names it` | - | - |
 | <a id="property-captureaimaxqueuesize"></a> `captureAiMaxQueueSize?` | `number` | Maximum number of PostHog.captureAi events kept in their queue before the oldest are dropped. AI events can be megabytes, so this is lower than `maxQueueSize`. The queue also keeps at most 50 MiB of AI events, whatever this is set to. A value of `0` or less uses the default. With the default storage on iOS and Android, unsent AI events are stored as files in the app's cache directory, which isn't backed up, so they are sent on the next launch if the app is killed. The OS may clear that directory when the device is low on space. With `persistence: 'memory'`, `customStorage`, or where Expo's file system isn't available, unsent AI events are kept only in memory. **Default** `100` | - | - |
 | <a id="property-captureairequesttimeoutms"></a> `captureAiRequestTimeoutMs?` | `number` | Timeout, in milliseconds, of a PostHog.captureAi request. AI requests can carry several MB, so this is longer than `requestTimeout`. A value of `0` or less uses the default. After a request times out, its events are sent again in batches half the size. **Default** `60000` | - | - |
 | <a id="property-captureapplifecycleevents"></a> `captureAppLifecycleEvents?` | `boolean` | Captures app lifecycle events such as Application Installed, Application Updated, Application Opened and Application Backgrounded. Application Opened carries `from_background`: `false` at launch, `true` when the app returns from the background. Application Installed and Application Updated events are not supported with persistence set to 'memory'. On by default from 4.39.0. **Default** `true` | - | - |
@@ -3226,7 +3250,7 @@ Props for the PostHogMaskView component.
 | <a id="property-maxqueuesize"></a> `maxQueueSize?` | `number` | The maximum number of cached messages either in memory or on the local storage (must be higher than `flushAt`) When the queue is full, the SDK drops the oldest event first. **Default** `1000` | - | `Omit.maxQueueSize` |
 | <a id="property-overridedisplaylanguage"></a> `overrideDisplayLanguage?` | `string` \| `null` | Overrides the language used when rendering translated survey copy. When unset, the SDK falls back to the persisted person property `language` and then the device locale. | - | - |
 | <a id="property-persistence"></a> `persistence?` | `"memory"` \| `"file"` | Allows you to provide the storage type. 'file' will try to load the best available storage, the provided 'customStorage', 'customAsyncStorage' or in-memory storage. Events captured offline stay in the queue. A flush that fails with a network error keeps them and retries later. With 'file', the queue is stored on the device and survives an app restart. **Default** `'file'` | - | - |
-| <a id="property-personprofiles"></a> `personProfiles?` | `"always"` \| `"identified_only"` \| `"never"` | Determines when to create Person Profiles for users. - 'always': Always create a person profile for every user (anonymous and identified). - 'identified_only': Only create a person profile when the user is identified via identify(), alias(), or group(). Events captured before identification will NOT have person profiles and will be anonymous events. - 'never': Never create person profiles. identify(), alias(), and group() will be no-ops. **Default** `'identified_only'` **Examples** `// Only create profiles when users are identified (recommended for most apps) const posthog = new PostHog('<api_key>', { personProfiles: 'identified_only', }) // Later when user logs in: posthog.identify('user-123', { email: 'user@example.com' })` `// Always create profiles (for apps where you want to track all users) const posthog = new PostHog('<api_key>', { personProfiles: 'always', })` `// Never create profiles (anonymous analytics only) const posthog = new PostHog('<api_key>', { personProfiles: 'never', })` | - | `Omit.personProfiles` |
+| <a id="property-personprofiles"></a> `personProfiles?` | `"always"` \| `"identified_only"` \| `"never"` | Determines when to create Person Profiles for users. - 'always': Always create a person profile for every user (anonymous and identified). - 'identified_only': Only create a person profile once identify(), alias(), group(), groupIdentify(), setPersonProperties(), unsetPersonProperties() or createPersonProfile() is called. Events captured before that are anonymous events without person profiles. Any of these calls also enables person processing for an anonymous user. This is stored and stays on until reset(), so the call and every later event from that user are processed and billed as identified events, even if they never sign in. This is intentional, so person properties are never lost. To keep anonymous users personless, pass person properties to identify() instead of calling setPersonProperties() before it. To target feature flags without creating a profile, use setPersonPropertiesForFlags(). - 'never': Never create person profiles. The methods listed for 'identified_only' will be no-ops. `posthog-node` inherits this option but does not implement it (no-op). Control person processing per event there with `options: { process_person_profile: false }` on the call, in `withContext()`, or via `registerOptions()`. **Default** `'identified_only'` **Examples** `// Only create profiles when users are identified (recommended for most apps) const posthog = new PostHog('<api_key>', { personProfiles: 'identified_only', }) // Later when user logs in: posthog.identify('user-123', { email: 'user@example.com' })` `// Always create profiles (for apps where you want to track all users) const posthog = new PostHog('<api_key>', { personProfiles: 'always', })` `// Never create profiles (anonymous analytics only) const posthog = new PostHog('<api_key>', { personProfiles: 'never', })` | - | `Omit.personProfiles` |
 | <a id="property-preloadfeatureflags"></a> `preloadFeatureFlags?` | `boolean` | Whether to load feature flags when initialized or not **Default** `true` | - | `Omit.preloadFeatureFlags` |
 | <a id="property-pushidentityprovider"></a> `pushIdentityProvider?` | `PostHogPushIdentityProvider` | Mints a signed identity-verification token for push subscription requests. Only needed when your PostHog project requires identity verification for push. Requires `@posthog/react-native-plugin`. Called with the current `distinctId` and `appId`. Mint on your backend (HS256, `sub` = distinctId, an `app_id` claim, `aud` = `posthog:push_identity`), never in the app. Return `null` to send the request unauthenticated; a slow or throwing implementation does the same after 10 seconds. | - | - |
 | <a id="property-rageclickconfig"></a> `rageClickConfig?` | `PostHogRageClickConfig` | Configure rage click (rage tap) detection on iOS. The native iOS SDK fires a `$rageclick` event when a user taps the same area repeatedly in quick succession. The default thresholds (3 taps, 30 points, 1 second) were tuned for web and frequently produce false positives on mobile. Raise the thresholds or set `enabled: false` to suppress them. Android is unaffected — posthog-android does not have native rage click detection. Requires `@posthog/react-native-plugin`. | - | - |
@@ -3352,7 +3376,7 @@ Called by the native SDK with the current `distinctId` and `appId`. Return
 | Property | Type | Description |
 | ------ | ------ | ------ |
 | <a id="capturelog-1"></a> `captureLog?` | `boolean` | Enable capturing of logs as console events **Default** `true` |
-| <a id="capturenetworktelemetry"></a> `captureNetworkTelemetry?` | `boolean` | Enable capturing network telemetry iOS only **Default** `true` |
+| <a id="capturenetworktelemetry"></a> `captureNetworkTelemetry?` | `boolean` | Enable capturing network telemetry in session replay. Android and iOS only. Requires `@posthog/react-native-plugin` (`3.2.0` or later on Android; older plugin versions ignore this option on Android) and project-level network recording enabled in PostHog session replay settings. On Android, automatic capture covers React Native's `NetworkingModule`. Expo SDK 56+ apps using `expo/fetch` require manual setup (see the `@posthog/react-native-plugin` README). Recorded URLs include query strings and fragments. **Default** `true` |
 | <a id="capturetouches-1"></a> `captureTouches?` | `boolean` | Capture touch coordinates in session replay. Set to false to keep screenshots without recording taps that could reveal sensitive input on a known keypad layout. Does not change masking or `PostHogProvider` touch autocapture. Android and iOS only. Requires `@posthog/react-native-plugin`. Set before constructing PostHog. Changes after initialization do not update native state. **Default** `true` |
 | <a id="ioscapturemethod"></a> `iOSCaptureMethod?` | `"standard"` \| `"gpu"` | How iOS captures each replay screenshot. - `'standard'`: draws the window on the main thread. - `'gpu'`: experimental. Copies the window's layers and renders the copy on the GPU, in short main-thread steps. Content from another process, such as a web view's page, and Metal content are not captured. A custom `CALayer` subclass that is animating, such as a playing Lottie animation, is left out of the frame. Recording keeps roughly 25 to 30 MB more memory resident on average. Falls back to `'standard'` when a capture can't be made this way. iOS only. Requires `@posthog/react-native-plugin`. **Default** `'standard'` |
 | <a id="maskallimages"></a> `maskAllImages?` | `boolean` | Enable masking of all images to a placeholder. The project setting can also turn this on. It never turns it off. Older `@posthog/react-native-plugin` versions and `posthog-react-native-session-replay` ignore the project setting. **Default** `true` |

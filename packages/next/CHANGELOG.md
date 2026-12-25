@@ -1,5 +1,29 @@
 # @posthog/next
 
+## 1.3.0
+
+### Minor Changes
+
+- [#6221](https://github.com/PostHog/posthog-js/pull/6221) [`ca71dae`](https://github.com/PostHog/posthog-js/commit/ca71dae16ef5a1fa3c19e88101d770918b31b77c) Thanks [@dustinbyrne](https://github.com/dustinbyrne)! - Add `@posthog/next/server` subpath exporting `getServerPostHog`, `shutdownPostHog`, and `registerPostHog` for request-free server usage (such as `generateStaticParams`, `after()`, cron jobs, Edge routes, and standalone scripts). `getServerPostHog` accepts only a project selector (`{ projectToken? }`), lazily creates a default client when unregistered, and falls back to the sole registered project; `shutdownPostHog` drains and evicts cached clients while retaining `registerPostHog` configuration across recreation.
+  (2026-12-22)
+
+- [#6059](https://github.com/PostHog/posthog-js/pull/6059) [`37a1014`](https://github.com/PostHog/posthog-js/commit/37a10145b0977ded9b49fa5614c06c8dd7bef69b) Thanks [@dustinbyrne](https://github.com/dustinbyrne)! - Add `registerPostHog` from `@posthog/next/instrumentation` to configure the shared server-side PostHog client once at startup (enabling Node.js process exception autocapture by default and configuring the Edge runtime without Node listeners).
+
+  Server clients are now cached strictly by `projectToken` per runtime rather than `(projectToken, host)`: callers omitting `host` inherit the registered host, conflicting downstream options log a deduplicated `console.error`, legacy downstream `options`/`serverOptions` are deprecated in favor of `registerPostHog({ serverOptions })`, and server getters plus `PostHogProvider` fall back to the sole registered project when no `projectToken` or environment variable is set. (2026-12-22)
+
+### Patch Changes
+
+- Updated dependencies [[`28c1dfa`](https://github.com/PostHog/posthog-js/commit/28c1dfafeb11013480e25267543162adb45ed7a3)]:
+  - posthog-js@1.467.7
+
+## 1.2.0
+
+### Minor Changes
+
+- [#6283](https://github.com/PostHog/posthog-js/pull/6283) [`5debf2a`](https://github.com/PostHog/posthog-js/commit/5debf2aea6077a3a9c09127cd7288dca80ceed63) Thanks [@turnipdabeets](https://github.com/turnipdabeets)! - Stop Next.js 16.3+ from logging "encountered the unstable value `Date.now()` while prerendering" on every request when Cache Components and Partial Prefetching are on and you use `<PostHogProvider bootstrapFlags>`, `getPostHog()` or `withPostHogContext()`.
+
+  `@posthog/next` now needs Next.js 13.4 or later. To keep using it, upgrade Next.js to 13.4+, where the App Router left beta. (2026-12-21)
+
 ## 1.1.1
 
 ### Patch Changes

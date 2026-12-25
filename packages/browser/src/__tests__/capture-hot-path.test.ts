@@ -1,6 +1,8 @@
 import { uuidv7 } from '@posthog/browser-common/utils/uuidv7'
+import * as eventUtils from '@posthog/browser-common/utils/event-utils'
 import { defaultPostHog } from './helpers/posthog-instance'
-import { PERSISTENCE_FACEBOOK_BROWSER_ID, PERSISTENCE_FACEBOOK_CLICK_ID } from '../constants'
+import { INITIAL_PERSON_INFO, PERSISTENCE_FACEBOOK_BROWSER_ID, PERSISTENCE_FACEBOOK_CLICK_ID } from '../constants'
+import { PostHogPersistence } from '../posthog-persistence'
 import type { CaptureResult, PostHogConfig } from '../types'
 
 // capture() runs inside click handlers, so its work adds directly to Interaction to Next Paint.
@@ -261,6 +263,27 @@ describe('capture() hot path', () => {
         )
         posthog.persistence!.register({ unrelated: 'again' })
         expect(posthog.persistence!.props[PERSISTENCE_FACEBOOK_CLICK_ID]).toEqual(fbc)
+    })
+
+    it('reads the shared cookie once per write when the write leaves it unchanged', () => {
+        const { posthog } = setupWithManyFlags({ persistence: 'localStorage+cookie' })
+        const cookieReads = vi.spyOn(document, 'cookie', 'get')
+
+        posthog.persistence!.register({ unrelated: 'change' })
+
+        expect(cookieReads).toHaveBeenCalledTimes(1)
+    })
+
+    it('reads the shared cookie once per write when there is nothing to put in it', () => {
+        const persistence = new PostHogPersistence({
+            name: uuidv7(),
+            persistence: 'localStorage+cookie',
+        } as PostHogConfig)
+        const cookieReads = vi.spyOn(document, 'cookie', 'get')
+
+        persistence.register({ unrelated: 'change' })
+
+        expect(cookieReads).toHaveBeenCalledTimes(1)
     })
 
     it('keeps a newer cookie $fbc over an older sibling localStorage value when the cookie wins', () => {
@@ -583,4 +606,32 @@ describe('capture() hot path', () => {
 
         expect(getItemSpy.mock.calls.filter(([key]) => key === storageKey)).toHaveLength(0)
     })
+
+    it.each<[PostHogConfig['persistence'], boolean]>([
+        ['localStorage+cookie', false],
+        ['localStorage+cookie', true],
+        ['localStorage', false],
+    ])(
+        'does not recompute $initial_person_info on subsequent captures (persistence: %s, cookieWinsOnConflict: %s)',
+        (persistence, cookieWinsOnConflict) => {
+            const { posthog } = setupWithManyFlags({ persistence, cookieWinsOnConflict })
+            expect(posthog.persistence!.props[INITIAL_PERSON_INFO]).toBeDefined()
+
+            const getPersonInfoSpy = vi.spyOn(eventUtils, 'getPersonInfo')
+            for (let i = 0; i < 5; i++) {
+                posthog.capture('$autocapture')
+            }
+
+            expect(getPersonInfoSpy).not.toHaveBeenCalled()
+
+            posthog.reset()
+            posthog.capture('$autocapture')
+            expect(getPersonInfoSpy).toHaveBeenCalled()
+            expect(posthog.persistence!.props[INITIAL_PERSON_INFO]).toBeDefined()
+
+            getPersonInfoSpy.mockClear()
+            posthog.capture('$autocapture')
+            expect(getPersonInfoSpy).not.toHaveBeenCalled()
+        }
+    )
 })

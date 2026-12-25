@@ -191,8 +191,10 @@ export function LinkQuestion({
     onPreviewSubmit,
     canGoBack,
     onBack,
+    hideButton,
 }: CommonQuestionProps & {
     question: LinkSurveyQuestion
+    hideButton?: boolean | undefined
 }) {
     return (
         <Fragment>
@@ -206,6 +208,7 @@ export function LinkQuestion({
                 appearance={appearance}
                 onSubmit={() => onSubmit('link clicked')}
                 onPreviewSubmit={() => onPreviewSubmit('link clicked')}
+                skipSubmitButton={hideButton}
                 canGoBack={canGoBack}
                 onBack={onBack}
             />
@@ -531,7 +534,7 @@ export function MultipleChoiceQuestion({
                                         id={inputId}
                                         aria-controls={openInputId}
                                     />
-                                    <span>{isOpenChoice ? `${choice}:` : choice}</span>
+                                    <span>{choice}</span>
                                 </div>
                                 {isOpenChoice && (
                                     <input
