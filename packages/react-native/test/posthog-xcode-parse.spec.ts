@@ -59,6 +59,16 @@ const ENV_WITHOUT_CI_OR_CLI_VARIABLES = Object.fromEntries(
   )
 )
 
+const extractFindPosthogTool = (): string => {
+  const contents = fs.readFileSync(SCRIPT_PATH, 'utf8')
+  const start = contents.indexOf('find_posthog_tool() {')
+  const end = contents.indexOf('\n}\n\nPOSTHOG_MIGRATION_GUIDE=', start)
+  if (start < 0 || end < 0) {
+    throw new Error(`Could not find find_posthog_tool in ${SCRIPT_PATH}`)
+  }
+  return contents.slice(start, end + 2)
+}
+
 const extractSed = (label: 'GIT_HOST' | 'GIT_REPO_PATH'): string => {
   const contents = fs.readFileSync(SCRIPT_PATH, 'utf8')
   // Match lines like:   GIT_HOST=$(echo "$GIT_REMOTE_URL" | sed -E '<expr>')
@@ -84,6 +94,86 @@ const extractCommandErrorBlock = (): string => {
   }
   return match[0]
 }
+
+describe('posthog-xcode.sh CLI lookup', () => {
+  const findPosthogTool = extractFindPosthogTool()
+  const projectDirs: string[] = []
+
+  afterEach(() => {
+    for (const projectDir of projectDirs.splice(0)) {
+      fs.rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
+
+  const lookup = (
+    name: string,
+    projectDir: string,
+    executable: boolean,
+    homeCli = false,
+    includeProjectDir = true,
+    localCliDirectory = false
+  ): string => {
+    projectDirs.push(path.dirname(projectDir))
+    fs.mkdirSync(projectDir, { recursive: true })
+    const homeBin = path.join(projectDir, 'home', '.posthog')
+    if (homeCli) {
+      fs.mkdirSync(homeBin, { recursive: true })
+      fs.writeFileSync(path.join(homeBin, name), '#!/bin/sh\n', { mode: 0o755 })
+    }
+    const appBin = path.join(projectDir, '..', 'node_modules', '.bin')
+    fs.mkdirSync(appBin, { recursive: true })
+    const localCli = path.join(appBin, name)
+    if (localCliDirectory) {
+      fs.mkdirSync(localCli)
+      fs.chmodSync(localCli, 0o755)
+    } else {
+      fs.writeFileSync(localCli, '#!/bin/sh\n', { mode: executable ? 0o755 : 0o644 })
+    }
+
+    const npmPath = path.join(ISOLATED_BIN, 'npm')
+    const result = execFileSync('/bin/bash', ['-c', `${findPosthogTool}\nfind_posthog_tool "$1"`, '--', name], {
+      env: {
+        ...process.env,
+        HOME: path.join(projectDir, 'home'),
+        PATH: path.dirname(npmPath),
+        ...(includeProjectDir ? { PROJECT_DIR: projectDir } : {}),
+      },
+      encoding: 'utf8',
+    }).trim()
+    return path.normalize(result)
+  }
+
+  it('prefers an executable app-local CLI when npm is unavailable', () => {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'posthog app-'))
+    expect(lookup('hog', path.join(projectDir, 'ios'), true)).toBe(path.join(projectDir, 'node_modules', '.bin', 'hog'))
+  })
+
+  it('does not select a non-executable app-local CLI', () => {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'posthog app-'))
+    expect(lookup('hog', path.join(projectDir, 'ios'), false)).toBe('')
+  })
+
+  it('prefers an app-local CLI over an executable home install', () => {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'posthog app-'))
+    expect(lookup('hog', path.join(projectDir, 'ios'), true, true)).toBe(
+      path.join(projectDir, 'node_modules', '.bin', 'hog')
+    )
+  })
+
+  it('falls back to an executable home CLI when PROJECT_DIR is unset', () => {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'posthog app-'))
+    expect(lookup('hog', path.join(projectDir, 'ios'), false, true, false)).toBe(
+      path.join(projectDir, 'home', '.posthog', 'hog')
+    )
+  })
+
+  it('ignores a directory named like the app-local CLI', () => {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'posthog app-'))
+    expect(lookup('hog', path.join(projectDir, 'ios'), false, true, true, true)).toBe(
+      path.join(projectDir, 'home', '.posthog', 'hog')
+    )
+  })
+})
 
 describe('posthog-xcode.sh remote URL parsing', () => {
   const HOST_SED = extractSed('GIT_HOST')

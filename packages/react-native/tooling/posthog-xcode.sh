@@ -174,17 +174,21 @@ find_posthog_tool() {
   local name="$1"
   local npm_global_prefix
   local npm_local_root
-  if [ -f "$HOME/.posthog/$name" ]; then
+  if [ -n "${PROJECT_DIR:-}" ] && [ -f "$PROJECT_DIR/../node_modules/.bin/$name" ] && [ -x "$PROJECT_DIR/../node_modules/.bin/$name" ]; then
+    echo "$PROJECT_DIR/../node_modules/.bin/$name"
+    return
+  fi
+  if [ -f "$HOME/.posthog/$name" ] && [ -x "$HOME/.posthog/$name" ]; then
     echo "$HOME/.posthog/$name"
     return
   fi
   npm_global_prefix=$(npm prefix -g 2>/dev/null || true)
-  if [ -n "$npm_global_prefix" ] && [ -f "$npm_global_prefix/bin/$name" ]; then
+  if [ -n "$npm_global_prefix" ] && [ -f "$npm_global_prefix/bin/$name" ] && [ -x "$npm_global_prefix/bin/$name" ]; then
     echo "$npm_global_prefix/bin/$name"
     return
   fi
   npm_local_root=$(npm root 2>/dev/null || true)
-  if [ -n "$npm_local_root" ] && [ -f "$npm_local_root/.bin/$name" ]; then
+  if [ -n "$npm_local_root" ] && [ -f "$npm_local_root/.bin/$name" ] && [ -x "$npm_local_root/.bin/$name" ]; then
     echo "$npm_local_root/.bin/$name"
     return
   fi
